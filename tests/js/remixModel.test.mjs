@@ -24,6 +24,7 @@ import {
   sectionBars,
   segments,
   splitClip,
+  splitClipsInHalf,
   updateClip,
 } from "../../static/js/remix/remixModel.js";
 
@@ -154,6 +155,16 @@ test("split cuts on a bar strictly inside the clip", () => {
   assert.deepEqual(out.clips.map((c) => [c.from_bar, c.to_bar, c.fade_in, c.fade_out]), [[0, 3, 2, 0], [3, 8, 0, 3]]);
   assert.equal(splitClip(long, "x", 0), null);
   assert.equal(splitClip(long, "x", 8), null);
+});
+
+test("split in half halves each clip, odd lengths giving the first half the extra bar", () => {
+  const clips = [clip("a", 0, 8, { fade_out: 2 }), clip("b", 8, 15), clip("c", 15, 16)];
+  const out = splitClipsInHalf(clips, ["a", "b", "c"]);
+  assert.deepEqual(out.clips.map((c) => [c.from_bar, c.to_bar, c.fade_out]), [
+    [0, 4, 0], [4, 8, 2], [8, 12, 0], [12, 15, 0], [15, 16, 0],
+  ]);
+  assert.equal(out.ids.length, 5, "the halves, plus the one-bar clip left as it was");
+  assert.equal(splitClipsInHalf(clips, ["c"]), null);
 });
 
 test("updateClip keeps fades inside the clip", () => {

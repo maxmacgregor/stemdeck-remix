@@ -35,6 +35,7 @@ import {
   sectionNames,
   segments,
   splitClip,
+  splitClipsInHalf,
   STEM_ORDER,
   updateClip,
 } from "./remixModel.js";
@@ -719,7 +720,7 @@ function renderInspector() {
       <div class="rx-empty-insp">
         Select a clip to change it. Drag clips to reorder them, or hold <kbd>Alt</kbd> while dropping to copy.
         Drag a clip's edge to trim it. <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste,
-        <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates, <kbd>S</kbd> splits at the playhead, <kbd>Delete</kbd> removes.
+        <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates, <kbd>S</kbd> splits at the playhead, <kbd>Shift</kbd>+<kbd>S</kbd> splits in half, <kbd>Delete</kbd> removes.
         Press <kbd>?</kbd> for every shortcut.
       </div>`;
     return;
@@ -774,6 +775,7 @@ function renderInspector() {
       <div class="rx-actions">
         <button class="rx-btn" data-act="listen" type="button">▶ Play from here</button>
         <button class="rx-btn" data-act="split" type="button">Split at playhead <span class="rx-kbd">S</span></button>
+        <button class="rx-btn" data-act="half" type="button">Split in half <span class="rx-kbd">Shift+S</span></button>
         <button class="rx-btn" data-act="dup" type="button">Duplicate <span class="rx-kbd">Ctrl+D</span></button>
         <button class="rx-btn" data-act="loop" type="button">Loop it</button>
         <button class="rx-btn rx-danger" data-act="del" type="button">Remove</button>
@@ -804,6 +806,7 @@ function wireInspector() {
     if (act === "dup") duplicateSelection();
     else if (act === "del") deleteSelection();
     else if (act === "split") splitAtPlayhead();
+    else if (act === "half") splitInHalf();
     else if (act === "loop") { S.loopOn = true; toRemixMode(); applyLoop(); }
     else if (act === "listen") {
       const it = itemById(selectedIds()[0]);
@@ -1011,6 +1014,13 @@ function splitAt(id, remixT) {
   if (!out) return false;
   commit({ clips: out.clips }, { select: [out.ids[1]] });
   return true;
+}
+
+function splitInHalf(ids = selectedIds()) {
+  if (!ids.length) { toast("Select a clip to split it in half"); return; }
+  const out = splitClipsInHalf(S.current.clips, ids);
+  if (!out) { toast("A one-bar clip can't be split in half"); return; }
+  commit({ clips: out.clips }, { select: out.ids });
 }
 
 function splitAtPlayhead() {
@@ -1295,6 +1305,7 @@ function showCtx(e, id, remixT) {
   const items = [
     ["play", "Play from here", ""],
     ["split", "Split here", "S"],
+    ["half", many ? `Split ${n} clips in half` : "Split in half", "Shift+S"],
     "-",
     ["dup", many ? `Duplicate ${n} clips` : "Duplicate", "Ctrl+D"],
     ["copy", "Copy", "Ctrl+C"],
@@ -1318,6 +1329,7 @@ function showCtx(e, id, remixT) {
     hideCtx();
     if (act === "play") { seekRemix(remixT); if (!player.isPlaying()) togglePlay(); }
     else if (act === "split") { if (!splitAt(id, remixT)) toast("Split at least a bar from the clip's edges"); }
+    else if (act === "half") splitInHalf();
     else if (act === "dup") duplicateSelection();
     else if (act === "copy") copySelection();
     else if (act === "cut") cutSelection();
@@ -1456,6 +1468,7 @@ function wireKeys() {
     else if (mod && k === "d") duplicateSelection();
     else if (mod && k === "a") setSelection(S.current.clips.map((c) => c.id));
     else if (mod) handled = false;
+    else if (k === "s" && e.shiftKey) splitInHalf();
     else if (k === "s") splitAtPlayhead();
     else if (k === "l") toggleLoop();
     else if (e.key === "ArrowLeft") { if (e.altKey) nudge(-1); else selectStep(-1, e.shiftKey); }

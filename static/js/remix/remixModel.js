@@ -339,6 +339,30 @@ export function splitClip(clips, id, bar) {
   return { clips: next, ids: [left.id, right.id] };
 }
 
+/**
+ * Split each clip in `ids` at its middle bar. An odd length gives the first
+ * half the extra bar. One-bar clips can't be halved and stay as they are.
+ * Returns null when none of them could be split.
+ */
+export function splitClipsInHalf(clips, ids) {
+  let next = clips;
+  const out = [];
+  let any = false;
+  for (const id of ids) {
+    const c = next.find((x) => x.id === id);
+    if (!c) continue;
+    const res = splitClip(next, id, c.from_bar + Math.ceil((c.to_bar - c.from_bar) / 2));
+    if (res) {
+      next = res.clips;
+      out.push(...res.ids);
+      any = true;
+    } else {
+      out.push(id);
+    }
+  }
+  return any ? { clips: next, ids: out } : null;
+}
+
 export function updateClip(clips, id, patch) {
   return clips.map((c) => {
     if (c.id !== id) return c;
