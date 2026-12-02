@@ -20,6 +20,10 @@ uv sync --extra dev        # Python 3.11-3.13, about 2.5 minutes the first time 
 RELOAD=1 FOREGROUND=1 ./run.sh start   # dev loop: auto-reload, logs in the terminal
 ```
 
+On Windows, `run.sh` does not work (it is bash). Install the tools once with
+`winget install astral-sh.uv` and `winget install Gyan.FFmpeg`, open a new terminal, then run
+`run.bat`. It syncs the packages and serves on http://localhost:8000.
+
 Needs FFmpeg 5.1 or newer on PATH. Models download on first use, into `~/.cache/torch/hub`
 and the Hugging Face cache. The CPU is fine for development: a 100 s song takes about 2.5
 minutes on 4 cores.
