@@ -23,7 +23,7 @@ nothing goes back to upstream StemDeck.
 | | |
 |---|---|
 | Fork runs (Linux, cloud session) | Done. Import, separation, beat grid and sections all work on CPU |
-| Fork runs (Windows, Max's machine) | `run.bat` added, not yet confirmed working |
+| Fork runs (Windows, Max's machine) | `run.bat` written with NVIDIA support, not yet confirmed working |
 | Proof of concept | Done. A bar-aligned extended edit of the test song sounds right (below) |
 | Milestone 1 | Not started |
 
@@ -207,9 +207,10 @@ script.
 
 ## Environment notes
 
-- Max develops on **Windows**. Start the fork with `run.bat`, since `run.sh` is bash only.
-  CPU separation works. An NVIDIA GPU needs the CUDA build of torch (see
-  `docs/build-from-source.md`).
+- Max develops on **Windows**, with an NVIDIA RTX 3060 Ti (8 GB) and a Ryzen 5 3600. Start the
+  fork with `run.bat`, since `run.sh` is bash only. It finds the GPU and installs the CUDA
+  12.4 build of torch 2.6.0 once; `run.bat cpu` forces the CPU. See `CLAUDE.md` for why a
+  plain `uv sync` must not be run on that machine.
 - Turn on **Detect structure** in the import bar before importing, or songs get no sections.
   Running the test suite can switch this back off.
 - Pull requests go to `maxmacgregor/stemdeck-remix`, never to `stemdeckapp/stemdeck`.

@@ -24,6 +24,12 @@ On Windows, `run.sh` does not work (it is bash). Install the tools once with
 `winget install astral-sh.uv` and `winget install Gyan.FFmpeg`, open a new terminal, then run
 `run.bat`. It syncs the packages and serves on http://localhost:8000.
 
+`run.bat` uses an NVIDIA GPU when `nvidia-smi` is found (`run.bat cpu` forces the CPU). It
+installs `torch 2.6.0+cu124` once and keeps it: a plain `uv sync` or `uv run` would put the
+CPU torch from `uv.lock` back. So on a GPU machine use
+`uv sync --inexact --no-install-package torch --no-install-package torchaudio --no-install-package torchvision`
+and `uv run --no-sync ...`. Torch must stay on 2.6.x (demucs 4.0.1 needs it; see `pyproject.toml`).
+
 Needs FFmpeg 5.1 or newer on PATH. Models download on first use, into `~/.cache/torch/hub`
 and the Hugging Face cache. The CPU is fine for development: a 100 s song takes about 2.5
 minutes on 4 cores.
