@@ -1,0 +1,7 @@
+[
+  {"label": "Intro", "from_bar": 0, "to_bar": 4},
+  {"label": "Intro (repeat)", "from_bar": 0, "to_bar": 4},
+  {"label": "Song as written", "from_bar": 4, "to_bar": 41},
+  {"label": "Outro, no vocals", "from_bar": 33, "to_bar": 41, "mute": ["vocals"]},
+  {"label": "Drums only, fade", "from_bar": 33, "to_bar": 37, "mute": ["vocals", "bass", "other"], "fade_out": true}
+]

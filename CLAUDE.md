@@ -51,4 +51,7 @@ Known upstream issues, present on a clean checkout:
 
 ## Map
 
-See `docs/remix/TOUR.md` for a guided tour of the parts that matter for remixing.
+- `docs/remix/PLAN.md`: the vision, decisions, milestones and open questions. **Read it first,**
+  and keep it current when a decision changes or a milestone moves.
+- `docs/remix/TOUR.md`: a guided tour of the StemDeck code that matters for remixing.
+- `scripts/remix/prototype_render.py`: the throwaway proof-of-concept renderer.
