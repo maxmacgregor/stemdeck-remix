@@ -1,0 +1,77 @@
+{
+  "_comment": "Bar grids that app/core/arrangement.py bar_starts and static/js/remix/remixModel.js barStarts must both produce (tests/test_arrangement.py, tests/js/remixModel.test.mjs).",
+  "cases": [
+    {
+      "name": "4/4 from the first beat",
+      "beats": [0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25, 5.75, 6.25, 6.75, 7.25, 7.75, 8.25, 8.75, 9.25, 9.75],
+      "duration": 10,
+      "grid": {"beats_per_bar": 4, "downbeat": 0},
+      "bpm": 120,
+      "expected": [0, 2.25, 4.25, 6.25, 8.25, 10]
+    },
+    {
+      "name": "4/4 with the downbeat on the third beat",
+      "beats": [0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25, 5.75, 6.25, 6.75, 7.25, 7.75, 8.25, 8.75, 9.25, 9.75],
+      "duration": 10,
+      "grid": {"beats_per_bar": 4, "downbeat": 2},
+      "bpm": 120,
+      "expected": [0, 3.25, 5.25, 7.25, 9.25, 10]
+    },
+    {
+      "name": "3/4",
+      "beats": [0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25, 5.75, 6.25, 6.75, 7.25, 7.75, 8.25, 8.75, 9.25, 9.75],
+      "duration": 10,
+      "grid": {"beats_per_bar": 3, "downbeat": 0},
+      "bpm": 120,
+      "expected": [0, 1.75, 3.25, 4.75, 6.25, 7.75, 9.25, 10]
+    },
+    {
+      "name": "no beat grid: a steady count at the song's tempo",
+      "beats": [],
+      "duration": 5,
+      "grid": {"beats_per_bar": 4, "downbeat": 0},
+      "bpm": 120,
+      "expected": [0, 2, 4, 5]
+    },
+    {
+      "name": "no beat grid and no tempo",
+      "beats": null,
+      "duration": 3,
+      "grid": null,
+      "bpm": null,
+      "expected": [0, 2, 3]
+    },
+    {
+      "name": "a song with no length",
+      "beats": [0.5, 1.0],
+      "duration": 0,
+      "grid": null,
+      "bpm": 120,
+      "expected": [0, 0]
+    },
+    {
+      "name": "unsorted beats, some outside the song",
+      "beats": [1.0, 0.5, -1, 0.0, 1.5, 2.0, 2.5, 99],
+      "duration": 3,
+      "grid": {"beats_per_bar": 2, "downbeat": 0},
+      "bpm": 120,
+      "expected": [0, 1.0, 2.0, 3]
+    },
+    {
+      "name": "a double-time stretch and a missed beat are evened out",
+      "beats": [0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 4.5, 5.0, 5.5, 6.0],
+      "duration": 7,
+      "grid": {"beats_per_bar": 4, "downbeat": 0},
+      "bpm": 120,
+      "expected": [0, 2, 4, 6, 7]
+    },
+    {
+      "name": "a downbeat past the bar is pulled back into it",
+      "beats": [0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25, 5.75, 6.25, 6.75, 7.25, 7.75, 8.25, 8.75, 9.25, 9.75],
+      "duration": 10,
+      "grid": {"beats_per_bar": 4, "downbeat": 9},
+      "bpm": 120,
+      "expected": [0, 3.75, 5.75, 7.75, 9.75, 10]
+    }
+  ]
+}

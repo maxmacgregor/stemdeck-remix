@@ -25,7 +25,7 @@ nothing goes back to upstream StemDeck.
 | Fork runs (Linux, cloud session) | Done. Import, separation, beat grid and sections all work on CPU |
 | Fork runs (Windows, Max's machine) | `run.bat` written with NVIDIA support, not yet confirmed working |
 | Proof of concept | Done. A bar-aligned extended edit of the test song sounds right (below) |
-| Milestone 1 | Not started |
+| Milestones 1–4 (first pass) | Built on `claude/song-section-arrangement-f9e5c0`: the Arrange screen, saved remixes, browser playback and WAV/MP3 export. Tested on Windows against a real song |
 
 ## Decisions so far
 
@@ -42,12 +42,22 @@ nothing goes back to upstream StemDeck.
 4. **Sections are a palette, the arrangement is the remix.** Detected or hand-edited
    sections are labels on the original timeline. A remix is a separate, ordered list of
    **clips** that refer to bar ranges of the original and can repeat, skip and reorder them.
-5. **A remix is saved on the server,** in the song's `metadata.json`. StemDeck saves the
-   studio mix in the browser, but a remix has to be rendered and exported, so the server
-   needs it. A remix will most likely be a StemDeck **version** with an arrangement
-   attached, since versions already mean "another take on this song, no extra audio".
-6. **Backend first.** The first milestone renders remixes from data, with tests and no UI,
-   so we can hear results before building the editor.
+5. **Remixes are saved on the server, in `jobs/<id>/remixes.json`.** Not `metadata.json`:
+   the pipeline rewrites that file wholesale and would drop them. A song can have several
+   named remixes (up to 32), and they are independent of StemDeck versions.
+6. **The editor is its own Arrange screen** (`static/remix.html`), opened with the Remix
+   button on the studio's Sections bar. It has its own lean player instead of bending the
+   studio's transport to remix time.
+7. **Bars come from a steady count with a user-set downbeat.** The detected beats are
+   evened out first (a beat much too close to the last is dropped, a gap of a missed beat
+   is filled), then counted in groups of `beats_per_bar` from the `downbeat` beat. The `bars`
+   field in `beats.json` is ignored. Bar 0 keeps the audio before the first downbeat, and
+   the last bar runs to the end of the song. Python (`bar_starts`) and JS (`barStarts`)
+   must agree; `tests/fixtures/remix_grid_cases.json` holds the cases both test against.
+8. **Playback is scheduled in the browser; export renders on the server.** Both use the
+   same joins: a 12 ms crossfade centred on each join, equal power where the music jumps
+   and linear where the next clip carries straight on in the source, so splitting a clip
+   and playing it in order is bit-exact. A remix is exactly as long as its clips added up.
 
 ## Test song: Amaarae, "sweeeet"
 
@@ -113,74 +123,86 @@ uv run python scripts/remix/prototype_render.py <job_id> docs/remix/examples/swe
 It is throwaway code: it has no tests, it reads `jobs/<job_id>` directly, and it skips EQ
 and the master. Milestone 1 replaces it.
 
-## Arrangement data model (draft)
+## Remix data model
 
-Subject to change in milestone 1. Saved in `metadata.json`, attached to a version.
+One entry of `jobs/<id>/remixes.json` (`{"remixes": [...]}`), checked by
+`app/core/arrangement.py`:
 
 ```json
 {
-  "id": "a1b2c3",
+  "id": "a1b2c3d4",
   "name": "Extended edit",
-  "grid": { "beats_per_bar": 4, "first_downbeat": 0 },
+  "grid": { "beats_per_bar": 4, "downbeat": 0 },
   "clips": [
     {
       "id": "c1",
       "label": "Intro",
+      "color": "#8391a5",
       "from_bar": 0,
       "to_bar": 4,
-      "stems": { "vocals": { "gain_db": 0, "mute": false } },
-      "fade_in_bars": 0,
-      "fade_out_bars": 0
+      "mute": ["vocals"],
+      "gain_db": 0,
+      "fade_in": 0,
+      "fade_out": 2
     }
-  ]
+  ],
+  "mix": { "vocals": { "gain_db": -3, "mute": false } },
+  "created_at": 0,
+  "updated_at": 0
 }
 ```
 
-- `from_bar` / `to_bar` index the original song's bar grid. Bar 0 also keeps the audio
-  before the first beat.
-- `stems` holds overrides only. A stem that isn't listed plays at the remix's base mix.
-- `grid` records the bar grid the clips were made against, so a later edit to the beat grid
-  can't move clips silently.
+- `from_bar` (inclusive) and `to_bar` (exclusive) index the original song's bar grid.
+- `mute` lists the stems silenced in that clip; `gain_db` is the clip's level; `fade_in`
+  and `fade_out` are in bars.
+- `mix` is the remix's base level and mute for each stem, under every clip.
+- `grid` is the bar count the clips were made against, so a change to it is deliberate.
+
+API, under `/api/jobs/{job_id}/remixes`: `GET` (the song's facts plus its remixes), `POST`,
+`PUT /{id}`, `DELETE /{id}`, and `GET /{id}/export.wav` or `export.mp3`.
 
 ## Milestones
 
-### 1. Arrangement data and rendering (backend only)
+Milestones 1 to 4 have a first pass on `claude/song-section-arrangement-f9e5c0`. What is
+not done yet is listed under each.
+
+### 1. Arrangement data and rendering (backend only): done
 
 - `app/core/arrangement.py`: the model and validation, written in the style of
   `app/core/versions.py` (pure functions, tolerant of damaged records).
 - Routes to save, load and delete arrangements.
-- `app/pipeline/remix_render.py`: renders an arrangement to WAV/MP3, reusing the EQ and
-  master chain from `fx_filters.py` and `mastering.py`.
+- `app/pipeline/remix_render.py`: renders an arrangement to WAV/MP3. **Not yet:** the
+  studio's EQ and master chain (`fx_filters.py`, `mastering.py`) are not applied.
 - Tests for the model, the routes and the renderer (join quality, length, mutes).
 
 **Done when** the "sweeeet" extended edit can be saved through the API and exported with no
 script.
 
-### 2. Bar grid and section clean-up
+### 2. Bar grid and section clean-up: partly done
 
-- Show bar lines on the timeline and snap section edges to them.
-- Decide how bars are counted (the open question below) and let the user fix the first
-  downbeat.
+- Done: bar lines on both timelines, every clip edge snaps to them, and beats per bar and
+  the downbeat are set in the Arrange screen's toolbar.
+- Not yet: snapping the studio's own section edges to bars.
 - Possibly a section suggestion built from per-stem energy changes, which found the real
   structure of the test song better than the detector did.
 
 **Done when** fixing "sweeeet"'s sections to match the real structure takes under a minute.
 
-### 3. Remix mode playback and editor
+### 3. Remix playback and editor: done
 
-- A Remix mode (`static/js/mode.js` already supports a mix per mode).
-- A strip of clip blocks under the waveform: drag to reorder, duplicate, delete, drag a
-  section in to add it.
-- Gapless arrangement playback in the browser. Each clip is a scheduled
-  `AudioBufferSourceNode` on the shared clock, with the same short crossfades as the
-  renderer.
-- The playhead and the transport have to work in remix time, which is no longer the same
-  as the original song's time. This is the hardest part of the project.
+- The Arrange screen (`static/remix.html`, `static/js/remix/`): the original song with its
+  sections on top, the arrangement below, an inspector and a mixer.
+- Clips can be dragged to reorder (Alt copies), cut, copied, pasted, duplicated, split at
+  the playhead, trimmed by their edges and nudged. Sections or a dragged bar range come in
+  from the original. Undo and redo cover every edit, and the remix saves itself.
+- Gapless playback: a lookahead scheduler with one `AudioBufferSourceNode` per stem per
+  stretch of clips, swapped live when the arrangement changes.
 
-### 4. Per-clip mix
+### 4. Per-clip mix: partly done
 
-- Stem levels and mutes for each clip, applied as gain automation at the clip boundaries.
-- Fades in and out per clip, and crossfades between clips.
+- Done: per-clip stem mutes, clip level, fades in and out, and a base mix per remix.
+- Not yet: a level per stem per clip (only mutes today), and longer crossfades between
+  clips.
 
 ### 5. Later ideas
 
@@ -193,17 +215,13 @@ script.
 
 ## Open questions
 
-- **How bars are counted.** Trust the `bars` field in `beats.json`, use a steady grid from
-  the first beat as the prototype does, or a steady grid with a user-set first downbeat?
-  Songs with real meter changes need some answer.
-- **How a remix relates to versions.** Is every remix a version, or can a version hold
-  several arrangements?
-- **Where the base mix comes from.** The studio mix lives in the browser. Should a remix
-  copy it when created, or keep its own from the start?
-- **Rendering in the browser or on the server.** The server renders for export either way.
-  Should playback use the same server render (simpler, but slower to update), or schedule
-  clips live in the browser (instant, but two implementations to keep in step)? The plan
-  above assumes the browser.
+- **Songs with real meter changes.** The steady count fits most songs. One with a genuine
+  change of meter would need the grid to change part way through.
+- **Where the base mix comes from.** Each remix keeps its own mix from the start; the
+  studio's mix, EQ and master are not copied in. Should a new remix start from the studio's
+  settings?
+- **The Arrange screen is English only.** The studio is translated (`static/js/i18n.js`);
+  the remix screen is not wired into it yet.
 
 ## Environment notes
 

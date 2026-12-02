@@ -1,0 +1,390 @@
+"""Remixes of a song: named arrangements of bar-aligned clips (docs/remix/PLAN.md).
+
+A song's sections are labels on its own timeline. A remix is a separate, ordered
+list of clips. Each clip names a range of the original song's bars and can be
+repeated, skipped or reordered, and can mute stems or fade in and out. A remix
+needs no audio of its own: the page plays it from the decoded stems, and the
+server renders it from the stem files for export (app/pipeline/remix_render.py).
+
+Bars, not seconds. A clip's edges are bar lines from the song's beat grid, so a
+join between two clips lands on the beat and keeps the groove. The bar grid is a
+steady count of `beats_per_bar` beats starting at beat `downbeat` of
+stems/beats.json. Bar 0 also holds whatever comes before that beat (the pickup
+and any silence), and the last bar runs to the end of the song. The detector's
+own `bars` field is not used: on the test songs it claimed meter changes that
+are not in the music (see PLAN.md, findings). static/js/remix/remixModel.js
+computes the same grid for playback; tests/fixtures/remix_grid_cases.json keeps
+the two in step.
+
+Remixes are kept in `jobs/<id>/remixes.json`, not metadata.json: the pipeline
+rewrites metadata.json whole when a run finishes, and only knows the fields it
+was written for.
+
+Everything read back goes through `clean_remixes`: a damaged or hand-edited file
+loses only the entries that are not a remix, never the song.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+import unicodedata
+import uuid
+from pathlib import Path
+from typing import Any
+
+from app.core.config import STEM_NAMES
+
+logger = logging.getLogger("stemdeck.arrangement")
+
+REMIXES_FILE = "remixes.json"
+REMIX_ID_RE = re.compile(r"^[a-z0-9]{1,16}\Z")
+CLIP_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}\Z")
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}\Z")
+
+MAX_REMIXES = 32
+MAX_CLIPS = 1000
+MAX_BAR = 10000
+NAME_MAX_CHARS = 60
+LABEL_MAX_CHARS = 64
+DEFAULT_COLOR = "#8391a5"
+MIN_GAIN_DB = -60.0
+MAX_GAIN_DB = 12.0
+MIN_BEATS_PER_BAR = 1
+MAX_BEATS_PER_BAR = 12
+DEFAULT_BEATS_PER_BAR = 4
+# Used only for a song with no beat grid, so its bars still exist.
+FALLBACK_BPM = 120.0
+
+# Held while remixes.json is read, changed and written back.
+_lock = threading.Lock()
+
+
+# ─── Small cleaners ───────────────────────────────────────────
+
+
+def _finite(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        f = float(value)
+    except OverflowError:
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _int(value: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        value = int(value)
+    if not isinstance(value, int):
+        return default
+    return max(lo, min(hi, value))
+
+
+def clean_text(value: Any, limit: int) -> str | None:
+    """Trimmed, control characters removed, at most `limit` long. None when
+    nothing is left."""
+    if not isinstance(value, str):
+        return None
+    text = "".join(" " if unicodedata.category(ch)[0] == "C" else ch for ch in value)
+    text = " ".join(text.split())[:limit].strip()
+    return text or None
+
+
+def clean_stem_list(value: Any) -> list[str]:
+    """Base stem names, in STEM_NAMES order, each once. Unknown names dropped."""
+    if not isinstance(value, list):
+        return []
+    wanted = {s for s in value if isinstance(s, str)}
+    return [s for s in STEM_NAMES if s in wanted]
+
+
+def clean_gain_db(value: Any) -> float:
+    return round(max(MIN_GAIN_DB, min(MAX_GAIN_DB, _finite(value, 0.0))), 2)
+
+
+# ─── The bar grid ─────────────────────────────────────────────
+
+
+def clean_grid(raw: Any) -> dict[str, int]:
+    raw = raw if isinstance(raw, dict) else {}
+    bpb = _int(
+        raw.get("beats_per_bar"), DEFAULT_BEATS_PER_BAR, MIN_BEATS_PER_BAR, MAX_BEATS_PER_BAR
+    )
+    downbeat = _int(raw.get("downbeat"), 0, 0, bpb - 1)
+    return {"beats_per_bar": bpb, "downbeat": downbeat}
+
+
+def regular_beats(times: list[float]) -> list[float]:
+    """The beats at the song's own pulse: a beat closer to the last one kept
+    than 3/4 of the typical gap is dropped (a stretch the tracker heard in
+    double time), and a gap of more than 1.5 typical gaps gets evenly spaced
+    beats (a stretch it missed). Without this, a double-time intro makes its
+    bars half as long and moves every bar line after it."""
+    if len(times) < 4:
+        return list(times)
+    gaps = sorted(b - a for a, b in zip(times, times[1:], strict=False))
+    typical = gaps[len(gaps) // 2]
+    if typical <= 0:
+        return list(times)
+    out = [times[0]]
+    for t in times[1:]:
+        gap = t - out[-1]
+        if gap < 0.75 * typical:
+            continue
+        if gap > 1.5 * typical:
+            k = math.floor(gap / typical + 0.5)
+            base = out[-1]
+            out.extend(base + j * (gap / k) for j in range(1, k))
+        out.append(t)
+    return out
+
+
+def bar_starts(beats: Any, duration: float, grid: Any = None, bpm: Any = None) -> list[float]:
+    """The start time of every bar, then the song's end: n + 1 times for n bars.
+
+    Bar 0 starts at 0, so it also holds the audio before its downbeat. Bar k > 0
+    starts on beat `downbeat + k * beats_per_bar` of `regular_beats`. The last bar runs to
+    `duration`. With no usable beats the bars are a steady count at `bpm` (or
+    FALLBACK_BPM) from 0, so every song can be arranged.
+    """
+    g = clean_grid(grid)
+    bpb, down = g["beats_per_bar"], g["downbeat"]
+    duration = max(0.0, _finite(duration, 0.0))
+    if duration <= 0:
+        return [0.0, 0.0]
+    times = sorted(
+        t
+        for t in (_finite(b, -1.0) for b in (beats if isinstance(beats, list) else []))
+        if 0.0 <= t < duration
+    )
+    if len(times) < 2:
+        tempo = _finite(bpm, 0.0)
+        tempo = tempo if 20.0 <= tempo <= 400.0 else FALLBACK_BPM
+        step = 60.0 / tempo
+        times = [i * step for i in range(int(duration / step) + 1) if i * step < duration]
+    times = regular_beats(times)
+    starts = [0.0]
+    k = 1
+    while True:
+        idx = down + k * bpb
+        if idx >= len(times):
+            break
+        t = round(times[idx], 6)
+        if t > starts[-1] and t < duration:
+            starts.append(t)
+        k += 1
+    starts.append(round(duration, 6))
+    return starts
+
+
+# ─── Clips and remixes ────────────────────────────────────────
+
+
+def clean_clip(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    cid = raw.get("id")
+    if not isinstance(cid, str) or not CLIP_ID_RE.match(cid):
+        return None
+    from_bar = _int(raw.get("from_bar"), -1, -1, MAX_BAR)
+    to_bar = _int(raw.get("to_bar"), -1, -1, MAX_BAR)
+    if from_bar < 0 or to_bar <= from_bar:
+        return None
+    color = raw.get("color")
+    length = to_bar - from_bar
+    fade_in = max(0.0, min(float(length), _finite(raw.get("fade_in"), 0.0)))
+    fade_out = max(0.0, min(float(length) - fade_in, _finite(raw.get("fade_out"), 0.0)))
+    return {
+        "id": cid,
+        "label": clean_text(raw.get("label"), LABEL_MAX_CHARS) or "Clip",
+        "color": color if isinstance(color, str) and COLOR_RE.match(color) else DEFAULT_COLOR,
+        "from_bar": from_bar,
+        "to_bar": to_bar,
+        "mute": clean_stem_list(raw.get("mute")),
+        "gain_db": clean_gain_db(raw.get("gain_db")),
+        "fade_in": round(fade_in, 3),
+        "fade_out": round(fade_out, 3),
+    }
+
+
+def clean_mix(raw: Any) -> dict[str, dict[str, Any]]:
+    """The remix's base mix: a level and a mute per stem. Only stems that
+    differ from unity and unmuted are kept."""
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for name in STEM_NAMES:
+        entry = raw.get(name)
+        if not isinstance(entry, dict):
+            continue
+        gain = clean_gain_db(entry.get("gain_db"))
+        mute = entry.get("mute") is True
+        if gain != 0.0 or mute:
+            out[name] = {"gain_db": gain, "mute": mute}
+    return out
+
+
+def clean_remix(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    rid = raw.get("id")
+    if not isinstance(rid, str) or not REMIX_ID_RE.match(rid):
+        return None
+    clips: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_clips = raw.get("clips")
+    for c in (raw_clips if isinstance(raw_clips, list) else [])[:MAX_CLIPS]:
+        clip = clean_clip(c)
+        if clip is None or clip["id"] in seen:
+            continue
+        seen.add(clip["id"])
+        clips.append(clip)
+    return {
+        "id": rid,
+        "name": clean_text(raw.get("name"), NAME_MAX_CHARS) or "Remix",
+        "grid": clean_grid(raw.get("grid")),
+        "clips": clips,
+        "mix": clean_mix(raw.get("mix")),
+        "created_at": _finite(raw.get("created_at"), 0.0),
+        "updated_at": _finite(raw.get("updated_at"), 0.0),
+    }
+
+
+def clean_remixes(value: Any) -> list[dict[str, Any]]:
+    """The remixes recorded on a song, made safe. Never raises."""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in value[:MAX_REMIXES]:
+        remix = clean_remix(raw)
+        if remix is None or remix["id"] in seen:
+            logger.warning("dropping an unreadable remix entry")
+            continue
+        seen.add(remix["id"])
+        out.append(remix)
+    return out
+
+
+def new_remix_id(existing: set[str]) -> str:
+    while True:
+        rid = uuid.uuid4().hex[:8]
+        if rid not in existing:
+            return rid
+
+
+def clip_spans(clips: list[dict[str, Any]], starts: list[float]) -> list[tuple[float, float]]:
+    """Each clip's (start, end) in the original song, in seconds. A clip whose
+    bars run past the song's last bar is cut to it; one wholly past it keeps
+    the last bar, so a grid edit never makes a clip vanish."""
+    n = max(1, len(starts) - 1)
+    spans = []
+    for clip in clips:
+        a = max(0, min(n - 1, int(clip["from_bar"])))
+        b = max(a + 1, min(n, int(clip["to_bar"])))
+        spans.append((starts[a], starts[b]))
+    return spans
+
+
+def remix_duration(remix: dict[str, Any], starts: list[float]) -> float:
+    return sum(e - s for s, e in clip_spans(remix["clips"], starts))
+
+
+# ─── Storage ──────────────────────────────────────────────────
+
+
+def _path(job_dir: Path) -> Path:
+    return job_dir / REMIXES_FILE
+
+
+def load_remixes(job_dir: Path) -> list[dict[str, Any]]:
+    path = _path(job_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):
+        logger.warning("could not read %s", path, exc_info=True)
+        return []
+    return clean_remixes(raw.get("remixes") if isinstance(raw, dict) else None)
+
+
+def _write(job_dir: Path, remixes: list[dict[str, Any]]) -> None:
+    path = _path(job_dir)
+    temp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        with temp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps({"version": 1, "remixes": remixes}, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+class RemixLimitError(Exception):
+    pass
+
+
+def create_remix(job_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
+    with _lock:
+        remixes = load_remixes(job_dir)
+        if len(remixes) >= MAX_REMIXES:
+            raise RemixLimitError
+        now = time.time()
+        remix = clean_remix(
+            {
+                **body,
+                "id": new_remix_id({r["id"] for r in remixes}),
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        assert remix is not None
+        remixes.append(remix)
+        _write(job_dir, remixes)
+        return remix
+
+
+def save_remix(job_dir: Path, remix_id: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    """Replace remix `remix_id`. None when the song has no such remix."""
+    with _lock:
+        remixes = load_remixes(job_dir)
+        for i, old in enumerate(remixes):
+            if old["id"] != remix_id:
+                continue
+            remix = clean_remix(
+                {
+                    **body,
+                    "id": remix_id,
+                    "created_at": old["created_at"],
+                    "updated_at": time.time(),
+                }
+            )
+            assert remix is not None
+            remixes[i] = remix
+            _write(job_dir, remixes)
+            return remix
+        return None
+
+
+def delete_remix(job_dir: Path, remix_id: str) -> bool:
+    with _lock:
+        remixes = load_remixes(job_dir)
+        kept = [r for r in remixes if r["id"] != remix_id]
+        if len(kept) == len(remixes):
+            return False
+        _write(job_dir, kept)
+        return True
+
+
+def get_remix(job_dir: Path, remix_id: str) -> dict[str, Any] | None:
+    return next((r for r in load_remixes(job_dir) if r["id"] == remix_id), None)
