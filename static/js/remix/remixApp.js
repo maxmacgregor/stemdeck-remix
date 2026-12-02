@@ -1,0 +1,1668 @@
+// remixApp.js: the arrangement editor (static/remix.html).
+//
+// The original song sits on top as a palette: its sections, and any run of bars
+// picked off its waveform, are dragged down into the arrangement. The
+// arrangement is a lane of clip blocks that are moved, copied, cut, pasted,
+// duplicated, split and trimmed, always on bar lines. Every edit is an undo step,
+// is heard at once (remixPlayer swaps its timeline mid-play), and is saved to the
+// server a moment later (PUT /api/jobs/{id}/remixes/{rid}).
+//
+// The data and the edits are remixModel.js, the sound is remixPlayer.js; this
+// file is the page.
+
+import {
+  barAt,
+  barCount,
+  barStarts,
+  barsLabel,
+  clampBars,
+  cleanGrid,
+  cloneClips,
+  clipsFromSections,
+  colorForSection,
+  createHistory,
+  duplicateClips,
+  fmtTime,
+  insertClips,
+  itemAt,
+  layout,
+  makeClip,
+  moveClips,
+  nearestBar,
+  nudgeClips,
+  removeClips,
+  sectionBars,
+  sectionNames,
+  segments,
+  splitClip,
+  splitClipsInHalf,
+  STEM_ORDER,
+  updateClip,
+} from "./remixModel.js";
+import { createRemixPlayer } from "./remixPlayer.js";
+
+const STEM_COLORS = {
+  vocals: "#ef4444", drums: "#f97316", bass: "#eab308",
+  guitar: "#22c55e", piano: "#a855f7", other: "#9ca3af",
+};
+const STEM_LABELS = { vocals: "Vocals", drums: "Drums", bass: "Bass", guitar: "Guitar", piano: "Piano", other: "Other" };
+const ENV_RATE = 100; // envelope points per second
+const SAVE_DELAY = 700;
+const DRAG_THRESHOLD = 4;
+const MIN_PPS = 2;
+const MAX_PPS = 400;
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  title: $("rxTitle"), remixSelect: $("rxRemixSelect"), remixName: $("rxRemixName"),
+  newBtn: $("rxNew"), copyBtn: $("rxCopyRemix"), deleteBtn: $("rxDelete"), save: $("rxSave"),
+  exportBtn: $("rxExport"), exportMenu: $("rxExportMenu"),
+  play: $("rxPlay"), toStart: $("rxToStart"), time: $("rxTime"), total: $("rxTotal"), loop: $("rxLoop"),
+  undo: $("rxUndo"), redo: $("rxRedo"), bpb: $("rxBpb"), downPrev: $("rxDownPrev"), downNext: $("rxDownNext"),
+  downbeat: $("rxDownbeat"), bpm: $("rxBpm"), zoomIn: $("rxZoomIn"), zoomOut: $("rxZoomOut"), zoomFit: $("rxZoomFit"),
+  helpBtn: $("rxHelpBtn"), help: $("rxHelp"),
+  srcSections: $("rxSrcSections"), srcWrap: $("rxSrcWaveWrap"), srcWave: $("rxSrcWave"),
+  srcSel: $("rxSrcSel"), srcSelLabel: $("rxSrcSelLabel"), srcPlayhead: $("rxSrcPlayhead"), srcAdd: $("rxSrcAdd"),
+  arrMeta: $("rxArrMeta"), reset: $("rxReset"), scroll: $("rxArrScroll"), inner: $("rxArrInner"),
+  ruler: $("rxRuler"), loopBand: $("rxLoopBand"), lane: $("rxLane"), caret: $("rxCaret"), playhead: $("rxPlayhead"),
+  empty: $("rxEmpty"), inspector: $("rxInspector"), mixer: $("rxMixer"),
+  loading: $("rxLoading"), loadingText: $("rxLoadingText"), toast: $("rxToast"), ctx: $("rxCtx"), ghost: $("rxGhost"),
+};
+
+const S = {
+  jobId: null,
+  song: null,
+  beats: [],
+  remixes: [],
+  current: null, // { id, name, grid, clips, mix }
+  history: createHistory({ clips: [], grid: cleanGrid(null) }),
+  starts: [0, 0],
+  lay: { items: [], total: 0 },
+  segs: [],
+  selected: new Set(),
+  anchor: null,
+  clipboard: [],
+  pps: 10,
+  fitted: true,
+  mode: "remix", // or "source" while auditioning the original
+  remixPos: 0,
+  loopOn: false,
+  srcSel: null, // [fromBar, toBar]
+  envs: null,
+  envMax: 1,
+  solo: new Set(),
+  drag: null,
+};
+
+let player = null;
+
+// ─── Small helpers ───────────────────────────────────────────
+
+/** A hex colour mixed toward white by `amount` (0..1), for a canvas. */
+function lighten(hex, amount) {
+  let h = String(hex || "").replace("#", "");
+  if (h.length === 3 || h.length === 4) h = [...h.slice(0, 3)].map((c) => c + c).join("");
+  const n = parseInt(h.slice(0, 6), 16);
+  if (!Number.isFinite(n)) return "rgba(232,236,240,.6)";
+  const mix = (c) => Math.round(c + (255 - c) * amount);
+  return `rgb(${mix((n >> 16) & 255)},${mix((n >> 8) & 255)},${mix(n & 255)})`;
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+let toastTimer = 0;
+function toast(msg, { error = false, ms = 2600 } = {}) {
+  el.toast.textContent = msg;
+  el.toast.classList.toggle("error", error);
+  el.toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.toast.classList.add("hidden"), ms);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
+  });
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}));
+    throw new Error(detail?.detail ? JSON.stringify(detail.detail) : `HTTP ${res.status}`);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+const songDuration = () => S.song?.duration || player?.bufferDuration() || 0;
+const songStems = () => (S.song?.stems || []).map((s) => s.name).filter((n) => STEM_ORDER.includes(n));
+const selectedIds = () => S.current.clips.filter((c) => S.selected.has(c.id)).map((c) => c.id);
+const clipById = (id) => S.current.clips.find((c) => c.id === id);
+const itemById = (id) => S.lay.items.find((it) => it.clip.id === id);
+
+function srcBarsText(a, b) {
+  return b - a === 1 ? `Bar ${b}` : `Bars ${a + 1}–${b}`;
+}
+
+// ─── State changes ───────────────────────────────────────────
+
+function recompute() {
+  S.starts = barStarts(S.beats, songDuration(), S.current.grid, S.song?.bpm);
+  S.lay = layout(S.current.clips, S.starts);
+  S.segs = segments(S.lay);
+}
+
+/** Show a state without an undo step (a drag in progress). */
+function preview(state) {
+  S.current.clips = state.clips;
+  S.current.grid = state.grid;
+  const ids = new Set(state.clips.map((c) => c.id));
+  for (const id of [...S.selected]) if (!ids.has(id)) S.selected.delete(id);
+  recompute();
+  renderAll();
+  pushTimeline();
+}
+
+/** Make an edit: an undo step, heard at once, saved shortly. */
+function commit(patch, { select } = {}) {
+  const next = {
+    clips: patch.clips ?? S.current.clips,
+    grid: patch.grid ?? S.current.grid,
+  };
+  S.history.push(next);
+  if (select) { S.selected = new Set(select); S.anchor = select[select.length - 1] ?? null; }
+  preview(next);
+  scheduleSave();
+}
+
+function undo() {
+  const prev = S.history.undo();
+  if (prev) { preview(prev); scheduleSave(); } else toast("Nothing to undo");
+}
+
+function redo() {
+  const next = S.history.redo();
+  if (next) { preview(next); scheduleSave(); }
+}
+
+function pushTimeline() {
+  if (!player) return;
+  if (S.mode === "remix") {
+    player.setTimeline(S.segs, S.lay.total);
+    applyLoop();
+  }
+  el.total.textContent = fmtTime(S.lay.total);
+}
+
+// ─── Saving ──────────────────────────────────────────────────
+
+let saveTimer = 0;
+let saveChain = Promise.resolve();
+
+function setSave(text, error = false) {
+  el.save.textContent = text;
+  el.save.classList.toggle("error", error);
+}
+
+function remixBody(r = S.current) {
+  return JSON.stringify({ name: r.name, grid: r.grid, clips: r.clips, mix: r.mix });
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  setSave("Saving…");
+  saveTimer = setTimeout(flushSave, SAVE_DELAY);
+}
+
+function flushSave({ keepalive = false } = {}) {
+  clearTimeout(saveTimer);
+  if (!S.current) return saveChain;
+  const { id } = S.current;
+  const body = remixBody();
+  saveChain = saveChain.then(async () => {
+    try {
+      const res = await fetch(`/api/jobs/${S.jobId}/remixes/${id}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body, keepalive,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const saved = await res.json();
+      const i = S.remixes.findIndex((r) => r.id === id);
+      if (i >= 0) S.remixes[i] = saved;
+      if (S.current?.id === id && body === remixBody()) setSave("Saved");
+    } catch (e) {
+      console.warn("[remix] save failed:", e);
+      setSave("Not saved", true);
+    }
+  });
+  return saveChain;
+}
+
+// ─── Remixes: open, new, copy, delete ────────────────────────
+
+function lastKey() { return `stemdeck.remix.last.${S.jobId}`; }
+
+function openRemix(remix) {
+  S.current = {
+    id: remix.id,
+    name: remix.name,
+    grid: cleanGrid(remix.grid),
+    clips: remix.clips.map((c) => ({ ...c, mute: [...(c.mute || [])] })),
+    mix: JSON.parse(JSON.stringify(remix.mix || {})),
+  };
+  try { localStorage.setItem(lastKey(), remix.id); } catch { /* private mode */ }
+  S.history.reset({ clips: S.current.clips, grid: S.current.grid });
+  S.selected = new Set();
+  S.anchor = null;
+  S.srcSel = null;
+  S.remixPos = 0;
+  toRemixMode();
+  player?.pause();
+  recompute();
+  S.fitted = true;
+  fitZoom();
+  applyMix();
+  renderRemixList();
+  renderGrid();
+  renderSource();
+  renderAll();
+  renderMixer();
+  pushTimeline();
+  player?.seek(0);
+  setSave("");
+}
+
+function renderRemixList() {
+  el.remixSelect.innerHTML = S.remixes
+    .map((r) => `<option value="${esc(r.id)}"${r.id === S.current?.id ? " selected" : ""}>${esc(r.id === S.current?.id ? S.current.name : r.name)}</option>`)
+    .join("");
+  el.remixName.value = S.current?.name || "";
+}
+
+function defaultStarts() {
+  return barStarts(S.beats, songDuration(), null, S.song?.bpm);
+}
+
+async function newRemix({ name, grid, clips, mix } = {}) {
+  await flushSave();
+  const g = cleanGrid(grid ?? null);
+  const starts = barStarts(S.beats, songDuration(), g, S.song?.bpm);
+  const n = S.remixes.length + 1;
+  const made = await api(`/api/jobs/${S.jobId}/remixes`, {
+    method: "POST",
+    body: JSON.stringify({
+      name: name || `Remix ${n}`,
+      grid: g,
+      clips: clips || clipsFromSections(S.song.sections, starts),
+      mix: mix || {},
+    }),
+  });
+  S.remixes.push(made);
+  openRemix(made);
+  return made;
+}
+
+let deleteArmTimer = 0;
+async function deleteRemix() {
+  const btn = el.deleteBtn;
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "Delete?";
+    clearTimeout(deleteArmTimer);
+    deleteArmTimer = setTimeout(disarmDelete, 3500);
+    return;
+  }
+  disarmDelete();
+  clearTimeout(saveTimer);
+  const { id, name } = S.current;
+  try {
+    await saveChain;
+    await api(`/api/jobs/${S.jobId}/remixes/${id}`, { method: "DELETE" });
+  } catch (e) {
+    toast(`Could not delete: ${e.message}`, { error: true });
+    return;
+  }
+  S.remixes = S.remixes.filter((r) => r.id !== id);
+  S.current = null;
+  toast(`Deleted “${name}”`);
+  if (S.remixes.length) openRemix(S.remixes[0]);
+  else await newRemix({ name: "Remix 1" });
+}
+
+function disarmDelete() {
+  clearTimeout(deleteArmTimer);
+  delete el.deleteBtn.dataset.armed;
+  el.deleteBtn.textContent = "Delete";
+}
+
+// ─── Modes: the remix, or auditioning the original ───────────
+
+function sourceSegments() {
+  const d = songDuration();
+  return [{ at: 0, len: d, srcStart: 0, mute: [], gain: 1, fadeIn: 0, fadeOut: 0, xIn: false, xOut: false }];
+}
+
+function audition(from, to) {
+  if (!player) return;
+  if (S.mode === "remix") S.remixPos = player.position();
+  S.mode = "source";
+  player.setLoop(null);
+  player.setStopAt(to);
+  player.setTimeline(sourceSegments(), songDuration(), { keepPosition: false });
+  player.play(from);
+  el.srcPlayhead.classList.remove("hidden");
+  updatePlayButton();
+}
+
+function toRemixMode() {
+  if (S.mode !== "source" || !player) { S.mode = "remix"; return; }
+  player.pause();
+  S.mode = "remix";
+  player.setStopAt(null);
+  player.setTimeline(S.segs, S.lay.total, { keepPosition: false });
+  player.seek(Math.min(S.remixPos, S.lay.total));
+  applyLoop();
+  el.srcPlayhead.classList.add("hidden");
+  updatePlayButton();
+}
+
+function togglePlay() {
+  if (!player) return;
+  if (S.mode === "source") {
+    if (player.isPlaying()) { player.pause(); updatePlayButton(); return; }
+    toRemixMode();
+  }
+  if (player.isPlaying()) player.pause();
+  else if (S.lay.total > 0) player.play();
+  updatePlayButton();
+}
+
+function updatePlayButton() {
+  const on = !!player?.isPlaying();
+  el.play.classList.toggle("playing", on);
+  el.play.setAttribute("aria-label", on ? "Pause" : "Play");
+}
+
+function seekRemix(t) {
+  toRemixMode();
+  S.remixPos = Math.max(0, Math.min(S.lay.total, t));
+  player?.seek(S.remixPos);
+  updatePlayhead(S.remixPos);
+}
+
+function onTime(t) {
+  if (S.mode === "source") {
+    const d = songDuration();
+    el.srcPlayhead.style.left = `${(t / Math.max(1e-6, d)) * 100}%`;
+    el.time.textContent = fmtTime(t);
+    return;
+  }
+  S.remixPos = t;
+  updatePlayhead(t);
+}
+
+function onEnded() {
+  if (S.mode === "source") {
+    S.mode = "remix";
+    player.setStopAt(null);
+    player.setTimeline(S.segs, S.lay.total, { keepPosition: false });
+    player.seek(S.remixPos);
+    applyLoop();
+    el.srcPlayhead.classList.add("hidden");
+  }
+  updatePlayButton();
+}
+
+let lastPlayingId = null;
+function updatePlayhead(t) {
+  const x = t * S.pps;
+  el.playhead.style.left = `${x}px`;
+  el.time.textContent = fmtTime(t);
+  // Keep the playhead in view while it plays.
+  if (player?.isPlaying()) {
+    const sc = el.scroll;
+    if (x < sc.scrollLeft || x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = Math.max(0, x - 80);
+  }
+  const it = player?.isPlaying() ? itemAt(S.lay, t) : null;
+  const id = it?.clip.id ?? null;
+  if (id !== lastPlayingId) {
+    el.lane.querySelector(".rx-clip.playing")?.classList.remove("playing");
+    if (id) el.lane.querySelector(`[data-id="${CSS.escape(id)}"]`)?.classList.add("playing");
+    lastPlayingId = id;
+  }
+}
+
+// ─── Loop ────────────────────────────────────────────────────
+
+function loopRange() {
+  const items = S.lay.items.filter((it) => S.selected.has(it.clip.id));
+  if (!items.length) return S.lay.total > 0 ? { start: 0, end: S.lay.total } : null;
+  return { start: Math.min(...items.map((i) => i.at)), end: Math.max(...items.map((i) => i.at + i.len)) };
+}
+
+function applyLoop() {
+  const range = S.loopOn ? loopRange() : null;
+  el.loop.setAttribute("aria-pressed", String(S.loopOn));
+  if (range) {
+    el.loopBand.classList.remove("hidden");
+    el.loopBand.style.left = `${range.start * S.pps}px`;
+    el.loopBand.style.width = `${(range.end - range.start) * S.pps}px`;
+  } else {
+    el.loopBand.classList.add("hidden");
+  }
+  if (S.mode === "remix") player?.setLoop(range);
+}
+
+function toggleLoop() {
+  S.loopOn = !S.loopOn;
+  toRemixMode();
+  applyLoop();
+}
+
+// ─── Zoom ────────────────────────────────────────────────────
+
+function fitZoom() {
+  const w = el.scroll.clientWidth - 24;
+  S.pps = Math.max(MIN_PPS, Math.min(MAX_PPS, w / Math.max(8, S.lay.total || songDuration() || 8)));
+  S.fitted = true;
+}
+
+function zoom(factor, anchorClientX) {
+  const sc = el.scroll;
+  const rect = sc.getBoundingClientRect();
+  const ax = anchorClientX != null ? anchorClientX - rect.left : sc.clientWidth / 2;
+  const t = (sc.scrollLeft + ax) / S.pps;
+  S.pps = Math.max(MIN_PPS, Math.min(MAX_PPS, S.pps * factor));
+  S.fitted = false;
+  renderArrangement();
+  applyLoop();
+  sc.scrollLeft = Math.max(0, t * S.pps - ax);
+  updatePlayhead(player?.position() ?? S.remixPos);
+}
+
+// ─── Rendering: arrangement ──────────────────────────────────
+
+function renderAll() {
+  renderArrangement();
+  renderInspector();
+  updateHistoryButtons();
+  renderGrid();
+  if (S.mode === "remix") updatePlayhead(player?.position() ?? S.remixPos);
+}
+
+function updateHistoryButtons() {
+  el.undo.disabled = !S.history.canUndo;
+  el.redo.disabled = !S.history.canRedo;
+}
+
+function renderArrangement() {
+  const { items, total } = S.lay;
+  const pps = S.pps;
+  const width = Math.max(el.scroll.clientWidth, total * pps + 120);
+  el.inner.style.width = `${width}px`;
+
+  // Ruler: a tick on every bar of the remix, numbers often enough to read.
+  const totalBars = items.reduce((n, it) => n + (it.toBar - it.fromBar), 0);
+  const avgBar = totalBars ? total / totalBars : 2;
+  const step = [1, 2, 4, 8, 16, 32, 64].find((s) => s * avgBar * pps >= 38) || 128;
+  const ticks = [];
+  let n = 0;
+  for (const it of items) {
+    for (let k = it.fromBar; k < it.toBar; k++) {
+      const x = (it.at + S.starts[k] - it.srcStart) * pps;
+      const major = n % step === 0;
+      if (major || avgBar * pps >= 6) ticks.push(`<div class="rx-tick${major ? " major" : ""}" style="left:${x.toFixed(1)}px"></div>`);
+      if (major) ticks.push(`<div class="rx-tick-label" style="left:${x.toFixed(1)}px">${n + 1}</div>`);
+      n++;
+    }
+  }
+  el.ruler.innerHTML = ticks.join("");
+
+  // Clips.
+  const frag = document.createDocumentFragment();
+  for (const it of items) frag.appendChild(clipEl(it));
+  el.lane.replaceChildren(frag);
+  for (const c of el.lane.querySelectorAll("canvas.rx-clip-wave")) drawClipWave(c);
+  lastPlayingId = null;
+
+  el.empty.classList.toggle("hidden", items.length > 0);
+  const orig = songDuration();
+  el.arrMeta.textContent = items.length
+    ? `${items.length} clip${items.length === 1 ? "" : "s"} · ${barsLabel(totalBars)} · ${fmtTime(total)}  (original ${fmtTime(orig)})`
+    : "";
+  el.total.textContent = fmtTime(total);
+  applyLoop();
+}
+
+function clipEl(it) {
+  const { clip } = it;
+  const w = Math.max(3, it.len * S.pps - 2);
+  const d = document.createElement("div");
+  d.className = `rx-clip${S.selected.has(clip.id) ? " selected" : ""}`;
+  d.dataset.id = clip.id;
+  d.style.cssText = `left:${(it.at * S.pps).toFixed(1)}px;width:${w.toFixed(1)}px;--cc:${clip.color}`;
+  d.title = `${clip.label}\n${srcBarsText(it.fromBar, it.toBar)} of the original · ${fmtTime(it.len)}`;
+  const bars = it.toBar - it.fromBar;
+  const badges = (clip.mute || [])
+    .map((s) => `<span class="rx-mute-badge" style="--sc:${STEM_COLORS[s]}">${esc((STEM_LABELS[s] || s).slice(0, 3).toUpperCase())}</span>`)
+    .join("");
+  const gain = clip.gain_db ? `<span class="rx-gain-badge">${clip.gain_db > 0 ? "+" : ""}${clip.gain_db} dB</span>` : "";
+  const barPx = (it.len / Math.max(1, bars)) * S.pps;
+  const fades = (clip.fade_in ? `<div class="rx-fade in" style="width:${(clip.fade_in * barPx).toFixed(1)}px"></div>` : "")
+    + (clip.fade_out ? `<div class="rx-fade out" style="width:${(clip.fade_out * barPx).toFixed(1)}px"></div>` : "");
+  d.innerHTML = `
+    <div class="rx-clip-head"><span class="rx-clip-label">${esc(clip.label)}</span>${w > 90 ? `<span class="rx-clip-bars">${it.fromBar + 1}–${it.toBar}</span>` : ""}</div>
+    <canvas class="rx-clip-wave"></canvas>
+    ${fades}
+    <div class="rx-clip-foot">${badges}${gain}</div>
+    ${w > 22 ? '<div class="rx-handle l" data-edge="l"></div><div class="rx-handle r" data-edge="r"></div>' : ""}`;
+  return d;
+}
+
+function drawClipWave(canvas) {
+  const id = canvas.parentElement?.dataset.id;
+  const it = itemById(id);
+  if (!it) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = Math.min(8000, canvas.clientWidth || 0);
+  const cssH = canvas.clientHeight || 0;
+  if (!cssW || !cssH) return;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  if (!S.envs) return;
+  const g = canvas.getContext("2d");
+  g.scale(dpr, dpr);
+  const muted = new Set(it.clip.mute || []);
+  for (const [name, m] of Object.entries(S.current.mix || {})) if (m.mute) muted.add(name);
+  const envs = [...S.envs].filter(([name]) => !muted.has(name)).map(([, e]) => e);
+  const mid = cssH / 2;
+  const scale = (cssH / 2 - 3) / S.envMax;
+  g.fillStyle = lighten(it.clip.color, 0.35);
+  const secPerPx = 1 / S.pps;
+  const bar = 2;
+  for (let x = 0; x < cssW; x += bar + 1) {
+    const t0 = it.srcStart + x * secPerPx;
+    const t1 = t0 + (bar + 1) * secPerPx;
+    const i0 = Math.floor(t0 * ENV_RATE);
+    const i1 = Math.max(i0 + 1, Math.ceil(t1 * ENV_RATE));
+    let peak = 0;
+    for (let i = i0; i < i1; i++) {
+      let sum = 0;
+      for (const e of envs) sum += e[i] || 0;
+      if (sum > peak) peak = sum;
+    }
+    const h = Math.max(1, peak * scale);
+    g.fillRect(x, mid - h, bar, h * 2);
+  }
+}
+
+// ─── Rendering: the original song ────────────────────────────
+
+function renderSource() {
+  const d = songDuration();
+  if (!d) return;
+  const w = el.srcWrap.clientWidth;
+  const sections = sectionNames(S.song.sections || []);
+  el.srcSections.innerHTML = sections.map((s, i) => {
+    const [a, b] = sectionBars(s, S.starts);
+    const left = (S.starts[a] / d) * 100;
+    const width = ((S.starts[b] - S.starts[a]) / d) * 100;
+    return `<div class="rx-src-chip" data-i="${i}" style="left:${left}%;width:calc(${width}% - 2px);--sc:${colorForSection(s)}" title="${esc(s.label)} · ${srcBarsText(a, b)}. Drag into the arrangement, click to listen, double-click to add to the end.">${esc(s.label)}</div>`;
+  }).join("");
+  el.srcSections._sections = sections;
+
+  const c = el.srcWave;
+  const dpr = window.devicePixelRatio || 1;
+  const h = el.srcWrap.clientHeight;
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  const g = c.getContext("2d");
+  g.scale(dpr, dpr);
+  // Bar lines, every fourth stronger, numbers where they fit.
+  const n = barCount(S.starts);
+  const avgPx = w / n;
+  const labelStep = [1, 2, 4, 8, 16, 32, 64].find((s) => s * avgPx >= 30) || 128;
+  g.font = "10px 'JetBrains Mono', monospace";
+  for (let k = 0; k < n; k++) {
+    const x = Math.round((S.starts[k] / d) * w) + 0.5;
+    const strong = k % 4 === 0;
+    if (!strong && avgPx < 5) continue;
+    g.fillStyle = strong ? "rgba(148,163,184,.22)" : "rgba(148,163,184,.08)";
+    g.fillRect(x, 0, 1, h);
+    if (k % labelStep === 0) {
+      g.fillStyle = "rgba(148,163,184,.55)";
+      g.fillText(String(k + 1), x + 3, 11);
+    }
+  }
+  // The whole song's waveform.
+  if (S.envs) {
+    const envs = [...S.envs.values()];
+    const mid = h / 2 + 4;
+    const scale = (h / 2 - 8) / S.envMax;
+    g.fillStyle = "rgba(232,236,240,.55)";
+    for (let x = 0; x < w; x += 2) {
+      const i0 = Math.floor((x / w) * d * ENV_RATE);
+      const i1 = Math.max(i0 + 1, Math.floor(((x + 2) / w) * d * ENV_RATE));
+      let peak = 0;
+      for (let i = i0; i < i1; i++) {
+        let sum = 0;
+        for (const e of envs) sum += e[i] || 0;
+        if (sum > peak) peak = sum;
+      }
+      const hh = Math.max(0.5, peak * scale);
+      g.fillRect(x, mid - hh, 1.5, hh * 2);
+    }
+  }
+  renderSourceSel();
+}
+
+function renderSourceSel() {
+  const d = songDuration();
+  if (!S.srcSel || !d) {
+    el.srcSel.classList.add("hidden");
+    el.srcAdd.classList.add("hidden");
+    return;
+  }
+  const [a, b] = S.srcSel;
+  el.srcSel.classList.remove("hidden");
+  el.srcAdd.classList.remove("hidden");
+  el.srcSel.style.left = `${(S.starts[a] / d) * 100}%`;
+  el.srcSel.style.width = `${((S.starts[b] - S.starts[a]) / d) * 100}%`;
+  el.srcSelLabel.textContent = `${srcBarsText(a, b)} · ${barsLabel(b - a)}`;
+}
+
+// ─── Rendering: grid controls ────────────────────────────────
+
+function renderGrid() {
+  if (!S.current) return;
+  const { beats_per_bar: bpb, downbeat } = S.current.grid;
+  const opts = new Set([2, 3, 4, 5, 6, 7, bpb]);
+  el.bpb.innerHTML = [...opts].sort((a, b) => a - b)
+    .map((v) => `<option value="${v}"${v === bpb ? " selected" : ""}>${v}/4</option>`).join("");
+  el.downbeat.textContent = String(downbeat + 1);
+  el.downbeat.title = `Bar 1 starts on beat ${downbeat + 1} of the beat grid`;
+}
+
+function bpmText() {
+  const b = S.beats;
+  if (b.length > 8) {
+    const gaps = [];
+    for (let i = 1; i < b.length; i++) gaps.push(b[i] - b[i - 1]);
+    gaps.sort((x, y) => x - y);
+    const med = gaps[gaps.length >> 1];
+    if (med > 0) return `${Math.round(60 / med)} BPM`;
+  }
+  return S.song?.bpm ? `${S.song.bpm} BPM` : "";
+}
+
+function setGrid(patch) {
+  const grid = cleanGrid({ ...S.current.grid, ...patch });
+  S.srcSel = null;
+  commit({ grid });
+  renderSource();
+}
+
+// ─── Rendering: inspector ────────────────────────────────────
+
+function stemToggles(clips) {
+  return songStems().map((s) => {
+    const muted = clips.filter((c) => c.mute.includes(s)).length;
+    const pressed = muted === 0;
+    const mixed = muted > 0 && muted < clips.length;
+    return `<button type="button" class="rx-stem-toggle${mixed ? " mixed" : ""}" data-stem="${s}" aria-pressed="${pressed}" style="--sc:${STEM_COLORS[s]}" title="${pressed ? "Mute" : "Unmute"} ${STEM_LABELS[s]} in ${clips.length > 1 ? "these clips" : "this clip"}">${STEM_LABELS[s]}</button>`;
+  }).join("");
+}
+
+function renderInspector() {
+  const ids = selectedIds();
+  const box = el.inspector;
+  if (!ids.length) {
+    box.innerHTML = `
+      <div class="rx-panel-head"><h2>Clip</h2></div>
+      <div class="rx-empty-insp">
+        Select a clip to change it. Drag clips to reorder them, or hold <kbd>Alt</kbd> while dropping to copy.
+        Drag a clip's edge to trim it. <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste,
+        <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates, <kbd>S</kbd> splits at the playhead, <kbd>Shift</kbd>+<kbd>S</kbd> splits in half, <kbd>Delete</kbd> removes.
+        Press <kbd>?</kbd> for every shortcut.
+      </div>`;
+    return;
+  }
+  const clips = ids.map(clipById);
+  if (clips.length > 1) {
+    const items = ids.map(itemById);
+    const bars = items.reduce((n, it) => n + it.toBar - it.fromBar, 0);
+    const secs = items.reduce((n, it) => n + it.len, 0);
+    box.innerHTML = `
+      <div class="rx-panel-head"><h2>${clips.length} clips</h2><span class="rx-hint">${barsLabel(bars)} · ${fmtTime(secs)}</span></div>
+      <div class="rx-insp-body">
+        <div class="rx-row"><span class="rx-field-label">Stems</span>${stemToggles(clips)}</div>
+        <div class="rx-actions">
+          <button class="rx-btn" data-act="dup" type="button">Duplicate <span class="rx-kbd">Ctrl+D</span></button>
+          <button class="rx-btn" data-act="loop" type="button">Loop these</button>
+          <button class="rx-btn rx-danger" data-act="del" type="button">Remove</button>
+        </div>
+      </div>`;
+    return;
+  }
+  const c = clips[0];
+  const it = itemById(c.id);
+  const n = barCount(S.starts);
+  const len = it.toBar - it.fromBar;
+  box.innerHTML = `
+    <div class="rx-panel-head"><h2>Clip</h2><span class="rx-hint">${srcBarsText(it.fromBar, it.toBar)} of the original · ${barsLabel(len)} · ${fmtTime(it.len)}</span></div>
+    <div class="rx-insp-body">
+      <div class="rx-row">
+        <label for="rxLabel">Name</label>
+        <input id="rxLabel" class="rx-input rx-label-input" type="text" maxlength="64" value="${esc(c.label)}" spellcheck="false" />
+        <input id="rxColor" type="color" value="${esc(c.color.length === 7 ? c.color : "#8391a5")}" title="Colour" />
+      </div>
+      <div class="rx-row">
+        <label>Bars</label>
+        <input id="rxFrom" class="rx-input rx-num" type="number" min="1" max="${n}" value="${it.fromBar + 1}" />
+        <span class="rx-muted-text">to</span>
+        <input id="rxTo" class="rx-input rx-num" type="number" min="1" max="${n}" value="${it.toBar}" />
+        <span class="rx-muted-text">of ${n} in the original</span>
+      </div>
+      <div class="rx-row"><span class="rx-field-label">Stems</span>${stemToggles([c])}</div>
+      <div class="rx-row">
+        <label for="rxGain">Level</label>
+        <input id="rxGain" class="rx-range" type="range" min="-24" max="6" step="0.5" value="${c.gain_db}" />
+        <span class="rx-db" id="rxGainVal">${c.gain_db > 0 ? "+" : ""}${c.gain_db} dB</span>
+        <label for="rxFadeIn" style="min-width:auto">Fade in</label>
+        <input id="rxFadeIn" class="rx-input rx-num" type="number" min="0" max="${len}" step="0.5" value="${c.fade_in}" />
+        <label for="rxFadeOut" style="min-width:auto">Fade out</label>
+        <input id="rxFadeOut" class="rx-input rx-num" type="number" min="0" max="${len}" step="0.5" value="${c.fade_out}" />
+        <span class="rx-muted-text">bars</span>
+      </div>
+      <div class="rx-actions">
+        <button class="rx-btn" data-act="listen" type="button">▶ Play from here</button>
+        <button class="rx-btn" data-act="split" type="button">Split at playhead <span class="rx-kbd">S</span></button>
+        <button class="rx-btn" data-act="half" type="button">Split in half <span class="rx-kbd">Shift+S</span></button>
+        <button class="rx-btn" data-act="dup" type="button">Duplicate <span class="rx-kbd">Ctrl+D</span></button>
+        <button class="rx-btn" data-act="loop" type="button">Loop it</button>
+        <button class="rx-btn rx-danger" data-act="del" type="button">Remove</button>
+      </div>
+    </div>`;
+}
+
+function wireInspector() {
+  const box = el.inspector;
+  box.addEventListener("click", (e) => {
+    const stem = e.target.closest(".rx-stem-toggle");
+    if (stem) {
+      const s = stem.dataset.stem;
+      const ids = selectedIds();
+      const clips = ids.map(clipById);
+      const allOn = clips.every((c) => !c.mute.includes(s));
+      let next = S.current.clips;
+      for (const id of ids) {
+        const c = clipById(id);
+        const mute = allOn ? [...new Set([...c.mute, s])] : c.mute.filter((x) => x !== s);
+        next = updateClip(next, id, { mute: STEM_ORDER.filter((x) => mute.includes(x)) });
+      }
+      commit({ clips: next });
+      return;
+    }
+    const act = e.target.closest("[data-act]")?.dataset.act;
+    if (!act) return;
+    if (act === "dup") duplicateSelection();
+    else if (act === "del") deleteSelection();
+    else if (act === "split") splitAtPlayhead();
+    else if (act === "half") splitInHalf();
+    else if (act === "loop") { S.loopOn = true; toRemixMode(); applyLoop(); }
+    else if (act === "listen") {
+      const it = itemById(selectedIds()[0]);
+      if (it) { seekRemix(it.at); if (!player.isPlaying()) togglePlay(); }
+    }
+  });
+  box.addEventListener("change", (e) => {
+    const id = selectedIds()[0];
+    const c = id && clipById(id);
+    if (!c) return;
+    const t = e.target;
+    const n = barCount(S.starts);
+    if (t.id === "rxLabel") {
+      const label = t.value.trim().slice(0, 64) || c.label;
+      if (label !== c.label) commit({ clips: updateClip(S.current.clips, id, { label }) });
+    } else if (t.id === "rxColor") {
+      commit({ clips: updateClip(S.current.clips, id, { color: t.value }) });
+    } else if (t.id === "rxFrom" || t.id === "rxTo") {
+      let a = Math.round(Number($("rxFrom").value)) - 1;
+      let b = Math.round(Number($("rxTo").value));
+      if (!Number.isFinite(a) || !Number.isFinite(b)) { renderInspector(); return; }
+      a = Math.max(0, Math.min(n - 1, a));
+      b = Math.max(a + 1, Math.min(n, b));
+      commit({ clips: updateClip(S.current.clips, id, { from_bar: a, to_bar: b }) });
+    } else if (t.id === "rxGain") {
+      commit({ clips: updateClip(S.current.clips, id, { gain_db: Number(t.value) }) });
+    } else if (t.id === "rxFadeIn" || t.id === "rxFadeOut") {
+      const v = Math.max(0, Number(t.value) || 0);
+      commit({ clips: updateClip(S.current.clips, id, t.id === "rxFadeIn" ? { fade_in: v } : { fade_out: v }) });
+    }
+  });
+  box.addEventListener("input", (e) => {
+    if (e.target.id === "rxGain") {
+      const v = Number(e.target.value);
+      $("rxGainVal").textContent = `${v > 0 ? "+" : ""}${v} dB`;
+    }
+  });
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.matches("input")) e.target.blur();
+  });
+}
+
+// ─── Mixer ───────────────────────────────────────────────────
+
+function applyMix() {
+  if (!player || !S.current) return;
+  for (const s of songStems()) {
+    const m = S.current.mix[s] || {};
+    player.setStemMix(s, { gainDb: m.gain_db || 0, mute: !!m.mute });
+  }
+  player.setSolo(S.solo);
+}
+
+function renderMixer() {
+  el.mixer.innerHTML = songStems().map((s) => {
+    const m = S.current?.mix[s] || {};
+    const db = m.gain_db || 0;
+    return `<div class="rx-mix-row" data-stem="${s}" style="--sc:${STEM_COLORS[s]}">
+      <span class="rx-mix-name">${STEM_LABELS[s]}</span>
+      <button type="button" class="rx-ms m" aria-pressed="${!!m.mute}" title="Mute ${STEM_LABELS[s]} in the whole remix">M</button>
+      <button type="button" class="rx-ms s" aria-pressed="${S.solo.has(s)}" title="Solo ${STEM_LABELS[s]} (only while listening, not saved)">S</button>
+      <input type="range" min="-24" max="6" step="0.5" value="${db}" aria-label="${STEM_LABELS[s]} level" />
+      <span class="rx-db">${db > 0 ? "+" : ""}${db} dB</span>
+    </div>`;
+  }).join("");
+}
+
+function wireMixer() {
+  el.mixer.addEventListener("click", (e) => {
+    const row = e.target.closest(".rx-mix-row");
+    const btn = e.target.closest(".rx-ms");
+    if (!row || !btn) return;
+    const s = row.dataset.stem;
+    if (btn.classList.contains("m")) {
+      const m = { gain_db: 0, mute: false, ...(S.current.mix[s] || {}) };
+      m.mute = !m.mute;
+      S.current.mix[s] = m;
+      scheduleSave();
+      renderArrangement();
+    } else {
+      if (S.solo.has(s)) S.solo.delete(s); else S.solo.add(s);
+    }
+    applyMix();
+    renderMixer();
+  });
+  el.mixer.addEventListener("input", (e) => {
+    const row = e.target.closest(".rx-mix-row");
+    if (!row || e.target.type !== "range") return;
+    const s = row.dataset.stem;
+    const v = Number(e.target.value);
+    S.current.mix[s] = { gain_db: v, mute: !!S.current.mix[s]?.mute };
+    row.querySelector(".rx-db").textContent = `${v > 0 ? "+" : ""}${v} dB`;
+    applyMix();
+    scheduleSave();
+  });
+  el.mixer.addEventListener("dblclick", (e) => {
+    const row = e.target.closest(".rx-mix-row");
+    if (!row || e.target.type !== "range") return;
+    S.current.mix[row.dataset.stem] = { gain_db: 0, mute: !!S.current.mix[row.dataset.stem]?.mute };
+    applyMix();
+    renderMixer();
+    scheduleSave();
+  });
+}
+
+// ─── Selection ───────────────────────────────────────────────
+
+function setSelection(ids, anchor) {
+  S.selected = new Set(ids);
+  if (anchor !== undefined) S.anchor = anchor;
+  for (const d of el.lane.children) d.classList.toggle("selected", S.selected.has(d.dataset.id));
+  renderInspector();
+  applyLoop();
+}
+
+function clickSelect(id, e) {
+  const clips = S.current.clips;
+  if (e.shiftKey && S.anchor && clipById(S.anchor)) {
+    const a = clips.findIndex((c) => c.id === S.anchor);
+    const b = clips.findIndex((c) => c.id === id);
+    const [lo, hi] = a < b ? [a, b] : [b, a];
+    setSelection(clips.slice(lo, hi + 1).map((c) => c.id));
+  } else if (e.ctrlKey || e.metaKey) {
+    const next = new Set(S.selected);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    setSelection([...next], id);
+  } else {
+    setSelection([id], id);
+  }
+}
+
+function selectStep(dir, extend) {
+  const clips = S.current.clips;
+  if (!clips.length) return;
+  const ids = selectedIds();
+  let i;
+  if (!ids.length) i = dir > 0 ? 0 : clips.length - 1;
+  else {
+    const edge = clips.findIndex((c) => c.id === (dir > 0 ? ids[ids.length - 1] : ids[0]));
+    i = Math.max(0, Math.min(clips.length - 1, edge + dir));
+  }
+  const id = clips[i].id;
+  if (extend) setSelection([...new Set([...ids, id])]);
+  else setSelection([id], id);
+  const it = itemById(id);
+  if (it) {
+    const sc = el.scroll;
+    const x = it.at * S.pps;
+    if (x < sc.scrollLeft || x + it.len * S.pps > sc.scrollLeft + sc.clientWidth) sc.scrollLeft = Math.max(0, x - 40);
+  }
+}
+
+// ─── Edits ───────────────────────────────────────────────────
+
+function deleteSelection() {
+  const ids = selectedIds();
+  if (!ids.length) return;
+  commit({ clips: removeClips(S.current.clips, ids) }, { select: [] });
+}
+
+function duplicateSelection() {
+  const ids = selectedIds();
+  if (!ids.length) { toast("Select a clip to duplicate"); return; }
+  const out = duplicateClips(S.current.clips, ids);
+  commit({ clips: out.clips }, { select: out.ids });
+}
+
+function copySelection() {
+  const ids = selectedIds();
+  if (!ids.length) return false;
+  S.clipboard = ids.map(clipById).map((c) => ({ ...c, mute: [...c.mute] }));
+  toast(`Copied ${ids.length} clip${ids.length === 1 ? "" : "s"}`, { ms: 1400 });
+  return true;
+}
+
+function cutSelection() {
+  const ids = selectedIds();
+  if (!ids.length) return;
+  S.clipboard = ids.map(clipById).map((c) => ({ ...c, mute: [...c.mute] }));
+  commit({ clips: removeClips(S.current.clips, ids) }, { select: [] });
+  toast(`Cut ${ids.length} clip${ids.length === 1 ? "" : "s"}: paste with Ctrl+V`, { ms: 1800 });
+}
+
+/** Where a paste goes: after the selection, else at the clip edge nearest the playhead. */
+function pasteIndex() {
+  const clips = S.current.clips;
+  const ids = selectedIds();
+  if (ids.length) return clips.findIndex((c) => c.id === ids[ids.length - 1]) + 1;
+  const it = itemAt(S.lay, S.remixPos);
+  if (!it) return clips.length;
+  return S.remixPos - it.at < it.len / 2 ? it.index : it.index + 1;
+}
+
+function paste() {
+  if (!S.clipboard.length) { toast("Nothing to paste: copy or cut a clip first"); return; }
+  const copies = cloneClips(S.clipboard);
+  commit({ clips: insertClips(S.current.clips, pasteIndex(), copies) }, { select: copies.map((c) => c.id) });
+}
+
+function splitAt(id, remixT) {
+  const it = itemById(id);
+  if (!it) return false;
+  const bar = nearestBar(S.starts, it.srcStart + (remixT - it.at));
+  const out = splitClip(S.current.clips, id, bar);
+  if (!out) return false;
+  commit({ clips: out.clips }, { select: [out.ids[1]] });
+  return true;
+}
+
+function splitInHalf(ids = selectedIds()) {
+  if (!ids.length) { toast("Select a clip to split it in half"); return; }
+  const out = splitClipsInHalf(S.current.clips, ids);
+  if (!out) { toast("A one-bar clip can't be split in half"); return; }
+  commit({ clips: out.clips }, { select: out.ids });
+}
+
+function splitAtPlayhead() {
+  const t = S.mode === "remix" ? (player?.position() ?? S.remixPos) : S.remixPos;
+  const it = itemAt(S.lay, t);
+  if (!it || !splitAt(it.clip.id, t)) toast("Put the playhead inside a clip, at least a bar from its edges, to split it");
+}
+
+function nudge(dir) {
+  const ids = selectedIds();
+  if (!ids.length) return;
+  const next = nudgeClips(S.current.clips, ids, dir);
+  if (next !== S.current.clips) commit({ clips: next });
+}
+
+function appendClips(clips) {
+  commit({ clips: [...S.current.clips, ...clips] }, { select: clips.map((c) => c.id) });
+  requestAnimationFrame(() => { el.scroll.scrollLeft = el.scroll.scrollWidth; });
+}
+
+// ─── Dragging into or within the arrangement ─────────────────
+
+function laneX(clientX) {
+  return clientX - el.inner.getBoundingClientRect().left;
+}
+
+/** Insertion index for a pointer over the lane, and the caret's x. */
+function dropIndex(clientX, ignore = new Set()) {
+  const x = laneX(clientX);
+  for (const it of S.lay.items) {
+    if (ignore.has(it.clip.id)) continue;
+    if (x < (it.at + it.len / 2) * S.pps) return { index: it.index, x: it.at * S.pps };
+  }
+  return { index: S.lay.items.length, x: S.lay.total * S.pps };
+}
+
+function overArrangement(e) {
+  const r = el.scroll.getBoundingClientRect();
+  return e.clientX >= r.left - 20 && e.clientX <= r.right + 20 && e.clientY >= r.top - 30 && e.clientY <= r.bottom + 30;
+}
+
+/**
+ * Follow the pointer with a ghost and a caret until it is released.
+ * `onDrop(index, copy)` runs for a release over the arrangement.
+ */
+function beginDrop(e, { label, sub, color, lifted = [], canCopy = false, onDrop }) {
+  const lift = new Set(lifted);
+  for (const d of el.lane.children) if (lift.has(d.dataset.id)) d.classList.add("lifted");
+  el.ghost.innerHTML = `${esc(label)} <small>${esc(sub)}</small>`;
+  el.ghost.style.setProperty("--cc", color || "var(--accent)");
+  el.ghost.classList.remove("hidden");
+  let last = e;
+  let scrollRaf = 0;
+
+  const place = (ev) => {
+    last = ev;
+    el.ghost.style.left = `${ev.clientX}px`;
+    el.ghost.style.top = `${ev.clientY}px`;
+    el.ghost.classList.toggle("copy", canCopy && ev.altKey);
+    const over = overArrangement(ev);
+    el.scroll.classList.toggle("drop-target", over);
+    if (over) {
+      const { x } = dropIndex(ev.clientX);
+      el.caret.style.left = `${x}px`;
+      el.caret.classList.remove("hidden");
+    } else {
+      el.caret.classList.add("hidden");
+    }
+  };
+  const autoscroll = () => {
+    const r = el.scroll.getBoundingClientRect();
+    if (overArrangement(last)) {
+      const edge = 50;
+      if (last.clientX < r.left + edge) el.scroll.scrollLeft -= (r.left + edge - last.clientX) / 3;
+      else if (last.clientX > r.right - edge) el.scroll.scrollLeft += (last.clientX - (r.right - edge)) / 3;
+      place(last);
+    }
+    scrollRaf = requestAnimationFrame(autoscroll);
+  };
+  const end = (ev, cancelled) => {
+    window.removeEventListener("pointermove", place);
+    window.removeEventListener("pointerup", up);
+    window.removeEventListener("keydown", key, true);
+    cancelAnimationFrame(scrollRaf);
+    el.ghost.classList.add("hidden");
+    el.caret.classList.add("hidden");
+    el.scroll.classList.remove("drop-target");
+    for (const d of el.lane.querySelectorAll(".lifted")) d.classList.remove("lifted");
+    S.drag = null;
+    if (!cancelled && overArrangement(ev)) onDrop(dropIndex(ev.clientX).index, canCopy && ev.altKey);
+  };
+  const up = (ev) => end(ev, false);
+  const key = (ev) => {
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); end(last, true); }
+    else if (ev.key === "Alt") place(last);
+  };
+  window.addEventListener("pointermove", place);
+  window.addEventListener("pointerup", up);
+  window.addEventListener("keydown", key, true);
+  S.drag = { end };
+  place(e);
+  scrollRaf = requestAnimationFrame(autoscroll);
+}
+
+/** A press that becomes a drag once it moves, or a click if it does not. */
+function pressOrDrag(e, { onDrag, onClick }) {
+  const x0 = e.clientX;
+  const y0 = e.clientY;
+  const move = (ev) => {
+    if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_THRESHOLD) return;
+    cleanup();
+    onDrag(ev);
+  };
+  const up = (ev) => { cleanup(); onClick?.(ev); };
+  const cleanup = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+// ─── Lane interactions ───────────────────────────────────────
+
+function wireLane() {
+  el.lane.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    hideCtx();
+    const clipDiv = e.target.closest(".rx-clip");
+    if (!clipDiv) {
+      if (!e.shiftKey && !e.ctrlKey && !e.metaKey) setSelection([], null);
+      return;
+    }
+    if (e.target.closest(".rx-rename")) return;
+    // Pressing a clip must still end an edit in the inspector, which would
+    // otherwise be rebuilt under the field and lose what was typed.
+    if (document.activeElement?.matches?.("input, select, textarea")) document.activeElement.blur();
+    e.preventDefault();
+    const id = clipDiv.dataset.id;
+    const handle = e.target.closest(".rx-handle");
+    if (handle) { startTrim(e, id, handle.dataset.edge); return; }
+    pressOrDrag(e, {
+      onClick: (ev) => clickSelect(id, ev),
+      onDrag: (ev) => {
+        if (!S.selected.has(id)) setSelection([id], id);
+        const ids = selectedIds();
+        const items = ids.map(itemById);
+        const bars = items.reduce((n, it) => n + it.toBar - it.fromBar, 0);
+        const first = clipById(ids[0]);
+        beginDrop(ev, {
+          label: ids.length > 1 ? `${ids.length} clips` : first.label,
+          sub: barsLabel(bars),
+          color: first.color,
+          lifted: ids,
+          canCopy: true,
+          onDrop: (index, copy) => {
+            if (copy) {
+              const copies = cloneClips(ids.map(clipById));
+              commit({ clips: insertClips(S.current.clips, index, copies) }, { select: copies.map((c) => c.id) });
+            } else {
+              const next = moveClips(S.current.clips, ids, index);
+              if (next.map((c) => c.id).join() !== S.current.clips.map((c) => c.id).join()) commit({ clips: next }, { select: ids });
+            }
+          },
+        });
+      },
+    });
+  });
+
+  el.lane.addEventListener("dblclick", (e) => {
+    const clipDiv = e.target.closest(".rx-clip");
+    if (!clipDiv || e.target.closest(".rx-handle")) return;
+    startRename(clipDiv.dataset.id);
+  });
+
+  el.lane.addEventListener("contextmenu", (e) => {
+    const clipDiv = e.target.closest(".rx-clip");
+    if (!clipDiv) return;
+    e.preventDefault();
+    const id = clipDiv.dataset.id;
+    if (!S.selected.has(id)) setSelection([id], id);
+    showCtx(e, id, laneX(e.clientX) / S.pps);
+  });
+
+  el.ruler.addEventListener("pointerdown", (e) => {
+    const seek = (ev) => seekRemix(laneX(ev.clientX) / S.pps);
+    seek(e);
+    const up = () => { window.removeEventListener("pointermove", seek); window.removeEventListener("pointerup", up); };
+    window.addEventListener("pointermove", seek);
+    window.addEventListener("pointerup", up);
+  });
+
+  el.scroll.addEventListener("wheel", (e) => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX);
+    } else if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scroll.scrollLeft += e.deltaY;
+    }
+  }, { passive: false });
+}
+
+function startTrim(e, id, edge) {
+  const it = itemById(id);
+  if (!it) return;
+  const before = S.history.current;
+  const n = barCount(S.starts);
+  const leftPx = it.at * S.pps;
+  const rightPx = (it.at + it.len) * S.pps;
+  const { srcStart, srcEnd } = it;
+  let changed = false;
+  el.ghost.classList.remove("hidden");
+  el.ghost.style.setProperty("--cc", it.clip.color);
+
+  const move = (ev) => {
+    const x = laneX(ev.clientX);
+    const c = clipById(id);
+    let patch;
+    if (edge === "r") {
+      const t = srcStart + (x - leftPx) / S.pps;
+      patch = { to_bar: Math.max(c.from_bar + 1, Math.min(n, nearestBar(S.starts, t))) };
+    } else {
+      const t = srcEnd - (rightPx - x) / S.pps;
+      patch = { from_bar: Math.max(0, Math.min(c.to_bar - 1, nearestBar(S.starts, t))) };
+    }
+    const next = { ...c, ...patch };
+    el.ghost.innerHTML = `${esc(srcBarsText(next.from_bar, next.to_bar))} <small>${barsLabel(next.to_bar - next.from_bar)}</small>`;
+    el.ghost.style.left = `${ev.clientX + 24}px`;
+    el.ghost.style.top = `${ev.clientY - 30}px`;
+    if (next.from_bar === c.from_bar && next.to_bar === c.to_bar) return;
+    changed = true;
+    preview({ clips: updateClip(S.current.clips, id, patch), grid: S.current.grid });
+    el.lane.querySelector(`[data-id="${CSS.escape(id)}"]`)?.classList.add("trimming");
+  };
+  const up = () => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    el.ghost.classList.add("hidden");
+    if (!changed) { setSelection([id], id); return; }
+    const final = { clips: S.current.clips, grid: S.current.grid };
+    S.history.replace(before);
+    commit(final, { select: [id] });
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+  move(e);
+}
+
+function startRename(id) {
+  const d = el.lane.querySelector(`[data-id="${CSS.escape(id)}"] .rx-clip-label`);
+  const c = clipById(id);
+  if (!d || !c) return;
+  const input = document.createElement("input");
+  input.className = "rx-rename";
+  input.value = c.label;
+  input.maxLength = 64;
+  d.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (keep) => {
+    if (done) return;
+    done = true;
+    const label = input.value.trim();
+    if (keep && label && label !== c.label) commit({ clips: updateClip(S.current.clips, id, { label }) });
+    else renderArrangement();
+  };
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.key === "Enter") finish(true);
+    if (ev.key === "Escape") finish(false);
+  });
+  input.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+}
+
+// ─── Context menu ────────────────────────────────────────────
+
+function showCtx(e, id, remixT) {
+  const n = selectedIds().length;
+  const many = n > 1;
+  const items = [
+    ["play", "Play from here", ""],
+    ["split", "Split here", "S"],
+    ["half", many ? `Split ${n} clips in half` : "Split in half", "Shift+S"],
+    "-",
+    ["dup", many ? `Duplicate ${n} clips` : "Duplicate", "Ctrl+D"],
+    ["copy", "Copy", "Ctrl+C"],
+    ["cut", "Cut", "Ctrl+X"],
+    ["paste", "Paste after", "Ctrl+V", !S.clipboard.length],
+    "-",
+    ["rename", "Rename", "", many],
+    ["loop", many ? "Loop these" : "Loop this clip", "L"],
+    ["del", many ? `Remove ${n} clips` : "Remove", "Del"],
+  ];
+  el.ctx.innerHTML = `<div class="rx-menu" role="menu">${items.map((i) => (i === "-"
+    ? "<hr>"
+    : `<button type="button" role="menuitem" data-act="${i[0]}"${i[3] ? " disabled" : ""}>${i[1]}<span class="rx-kbd">${i[2]}</span></button>`)).join("")}</div>`;
+  el.ctx.classList.remove("hidden");
+  const r = el.ctx.getBoundingClientRect();
+  el.ctx.style.left = `${Math.min(e.clientX, window.innerWidth - r.width - 8)}px`;
+  el.ctx.style.top = `${Math.min(e.clientY, window.innerHeight - r.height - 8)}px`;
+  el.ctx.onclick = (ev) => {
+    const act = ev.target.closest("[data-act]")?.dataset.act;
+    if (!act) return;
+    hideCtx();
+    if (act === "play") { seekRemix(remixT); if (!player.isPlaying()) togglePlay(); }
+    else if (act === "split") { if (!splitAt(id, remixT)) toast("Split at least a bar from the clip's edges"); }
+    else if (act === "half") splitInHalf();
+    else if (act === "dup") duplicateSelection();
+    else if (act === "copy") copySelection();
+    else if (act === "cut") cutSelection();
+    else if (act === "paste") paste();
+    else if (act === "rename") startRename(id);
+    else if (act === "loop") { S.loopOn = true; toRemixMode(); applyLoop(); }
+    else if (act === "del") deleteSelection();
+  };
+}
+
+function hideCtx() {
+  el.ctx.classList.add("hidden");
+}
+
+// ─── Source interactions ─────────────────────────────────────
+
+function srcTime(clientX) {
+  const r = el.srcWrap.getBoundingClientRect();
+  return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * songDuration();
+}
+
+function dragBars(e, a, b, label, color) {
+  beginDrop(e, {
+    label,
+    sub: barsLabel(b - a),
+    color,
+    onDrop: (index) => {
+      const clip = makeClip({ label, color: color || "#8391a5", from_bar: a, to_bar: b });
+      commit({ clips: insertClips(S.current.clips, index, [clip]) }, { select: [clip.id] });
+    },
+  });
+}
+
+function wireSource() {
+  el.srcSections.addEventListener("pointerdown", (e) => {
+    const chip = e.target.closest(".rx-src-chip");
+    if (!chip || e.button !== 0) return;
+    e.preventDefault();
+    const s = el.srcSections._sections[Number(chip.dataset.i)];
+    const [a, b] = sectionBars(s, S.starts);
+    pressOrDrag(e, {
+      onClick: () => {
+        S.srcSel = [a, b];
+        renderSourceSel();
+        audition(S.starts[a], S.starts[b]);
+      },
+      onDrag: (ev) => dragBars(ev, a, b, s.label, colorForSection(s)),
+    });
+  });
+  el.srcSections.addEventListener("dblclick", (e) => {
+    const chip = e.target.closest(".rx-src-chip");
+    if (!chip) return;
+    const s = el.srcSections._sections[Number(chip.dataset.i)];
+    const [a, b] = sectionBars(s, S.starts);
+    appendClips([makeClip({ label: s.label, color: colorForSection(s), from_bar: a, to_bar: b })]);
+    toast(`Added ${s.label} to the end`, { ms: 1400 });
+  });
+
+  el.srcSel.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !S.srcSel) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const [a, b] = S.srcSel;
+    pressOrDrag(e, {
+      onClick: () => audition(S.starts[a], S.starts[b]),
+      onDrag: (ev) => dragBars(ev, a, b, srcBarsText(a, b)),
+    });
+  });
+
+  el.srcWrap.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".rx-src-sel")) return;
+    e.preventDefault();
+    const t0 = srcTime(e.clientX);
+    const a0 = nearestBar(S.starts, t0);
+    const n = barCount(S.starts);
+    let moved = false;
+    const move = (ev) => {
+      if (!moved && Math.abs(ev.clientX - e.clientX) < DRAG_THRESHOLD) return;
+      moved = true;
+      const b0 = nearestBar(S.starts, srcTime(ev.clientX));
+      let a = Math.min(a0, b0);
+      let b = Math.max(a0, b0);
+      if (b === a) { if (b < n) b++; else a--; }
+      S.srcSel = [Math.max(0, a), Math.min(n, b)];
+      renderSourceSel();
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      if (!moved) {
+        // A click: listen from the bar it landed in.
+        const bar = barAt(S.starts, t0);
+        S.srcSel = null;
+        renderSourceSel();
+        audition(S.starts[bar], songDuration());
+      }
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  });
+
+  el.srcAdd.addEventListener("click", () => {
+    if (!S.srcSel) return;
+    const [a, b] = S.srcSel;
+    appendClips([makeClip({ label: srcBarsText(a, b), from_bar: a, to_bar: b })]);
+  });
+}
+
+// ─── Keyboard ────────────────────────────────────────────────
+
+function wireKeys() {
+  document.addEventListener("keydown", (e) => {
+    const t = e.target;
+    // A focused slider keeps its arrow keys, but Space still plays.
+    if (t.type === "range" && /^(Arrow|Home|End|Page)/.test(e.key)) return;
+    const typing = t.matches?.("input, select, textarea, [contenteditable]") && t.type !== "range";
+    if (e.key === "Escape") {
+      hideCtx();
+      el.exportMenu.classList.add("hidden");
+      if (!typing) setSelection([], null);
+      return;
+    }
+    if (typing || S.drag) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
+    let handled = true;
+    if (e.key === " ") togglePlay();
+    else if (e.key === "Home") seekRemix(0);
+    else if (e.key === "End") seekRemix(S.lay.total);
+    else if (e.key === "Delete" || e.key === "Backspace") deleteSelection();
+    else if (mod && k === "z" && !e.shiftKey) undo();
+    else if ((mod && k === "z" && e.shiftKey) || (mod && k === "y")) redo();
+    else if (mod && k === "c") copySelection();
+    else if (mod && k === "x") cutSelection();
+    else if (mod && k === "v") paste();
+    else if (mod && k === "d") duplicateSelection();
+    else if (mod && k === "a") setSelection(S.current.clips.map((c) => c.id));
+    else if (mod) handled = false;
+    else if (k === "s" && e.shiftKey) splitInHalf();
+    else if (k === "s") splitAtPlayhead();
+    else if (k === "l") toggleLoop();
+    else if (e.key === "ArrowLeft") { if (e.altKey) nudge(-1); else selectStep(-1, e.shiftKey); }
+    else if (e.key === "ArrowRight") { if (e.altKey) nudge(1); else selectStep(1, e.shiftKey); }
+    else if (e.key === "+" || e.key === "=") zoom(1.4);
+    else if (e.key === "-" || e.key === "_") zoom(1 / 1.4);
+    else if (e.key === "0") { fitZoom(); renderArrangement(); updatePlayhead(S.remixPos); }
+    else if (e.key === "?") el.help.showModal();
+    else handled = false;
+    if (handled) e.preventDefault();
+  });
+}
+
+// ─── Top bar and transport ───────────────────────────────────
+
+function exportRemix(ext) {
+  el.exportMenu.classList.add("hidden");
+  if (!S.current.clips.length) { toast("Add some clips first"); return; }
+  flushSave().then(() => {
+    const url = new URL(`/api/jobs/${S.jobId}/remixes/${S.current.id}/export.${ext}`, location.href).href;
+    const filename = `${[S.song.title, S.current.name].filter(Boolean).join(" - ").replace(/[\\/:*?"<>|]+/g, " ")}.${ext}`;
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (invoke) {
+      invoke("pick_export_destination", { filename }).then((token) => {
+        if (!token) return null;
+        toast("Rendering the remix…", { ms: 60000 });
+        return invoke("download_to_path", { token, url }).then(() => toast("Exported"));
+      }).catch((e) => toast(`Export failed: ${e?.message || e}`, { error: true }));
+      return;
+    }
+    toast("Rendering the remix… the download starts when it is ready.", { ms: 5000 });
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  });
+}
+
+function wireTop() {
+  el.remixSelect.addEventListener("change", async () => {
+    await flushSave();
+    const r = S.remixes.find((x) => x.id === el.remixSelect.value);
+    if (r) openRemix(r);
+  });
+  el.remixName.addEventListener("input", () => {
+    S.current.name = el.remixName.value.trim().slice(0, 60) || "Remix";
+    const opt = el.remixSelect.querySelector(`option[value="${CSS.escape(S.current.id)}"]`);
+    if (opt) opt.textContent = S.current.name;
+    scheduleSave();
+  });
+  el.remixName.addEventListener("keydown", (e) => { if (e.key === "Enter") el.remixName.blur(); });
+  el.newBtn.addEventListener("click", () => newRemix().catch((e) => toast(`Could not make a remix: ${e.message}`, { error: true })));
+  el.copyBtn.addEventListener("click", () => newRemix({
+    name: `${S.current.name} copy`.slice(0, 60),
+    grid: S.current.grid,
+    clips: S.current.clips,
+    mix: S.current.mix,
+  }).catch((e) => toast(`Could not copy: ${e.message}`, { error: true })));
+  el.deleteBtn.addEventListener("click", deleteRemix);
+  el.exportBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = el.exportMenu.classList.toggle("hidden") === false;
+    el.exportBtn.setAttribute("aria-expanded", String(open));
+  });
+  el.exportMenu.addEventListener("click", (e) => {
+    const ext = e.target.closest("[data-ext]")?.dataset.ext;
+    if (ext) exportRemix(ext);
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest(".rx-export")) el.exportMenu.classList.add("hidden");
+    if (!e.target.closest("#rxCtx")) hideCtx();
+  });
+
+  el.play.addEventListener("click", togglePlay);
+  el.toStart.addEventListener("click", () => seekRemix(0));
+  el.loop.addEventListener("click", toggleLoop);
+  el.undo.addEventListener("click", undo);
+  el.redo.addEventListener("click", redo);
+  el.bpb.addEventListener("change", () => {
+    setGrid({ beats_per_bar: Number(el.bpb.value) });
+    toast("Bar lines moved. Clips keep their bar numbers; undo puts it back.", { ms: 3200 });
+  });
+  const shift = (d) => {
+    const { beats_per_bar: bpb, downbeat } = S.current.grid;
+    setGrid({ downbeat: (downbeat + d + bpb) % bpb });
+  };
+  el.downPrev.addEventListener("click", () => shift(-1));
+  el.downNext.addEventListener("click", () => shift(1));
+  el.zoomIn.addEventListener("click", () => zoom(1.4));
+  el.zoomOut.addEventListener("click", () => zoom(1 / 1.4));
+  el.zoomFit.addEventListener("click", () => { fitZoom(); renderArrangement(); updatePlayhead(S.remixPos); });
+  el.helpBtn.addEventListener("click", () => el.help.showModal());
+  el.reset.addEventListener("click", () => {
+    commit({ clips: clipsFromSections(S.song.sections, S.starts) }, { select: [] });
+    toast("Back to the song as it is. Undo to get your arrangement back.", { ms: 3200 });
+  });
+  el.back = $("rxBack");
+  el.back.addEventListener("click", async (e) => {
+    e.preventDefault();
+    await flushSave();
+    location.href = "/";
+  });
+
+  let resizeRaf = 0;
+  window.addEventListener("resize", () => {
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => {
+      if (!S.current) return;
+      if (S.fitted) fitZoom();
+      renderSource();
+      renderArrangement();
+      updatePlayhead(S.remixPos);
+    });
+  });
+  window.addEventListener("pagehide", () => { if (el.save.textContent === "Saving…") flushSave({ keepalive: true }); });
+}
+
+// ─── Start ───────────────────────────────────────────────────
+
+function fail(msg) {
+  el.loadingText.innerHTML = msg;
+  el.loading.querySelector(".rx-spinner")?.remove();
+}
+
+async function init() {
+  S.jobId = new URLSearchParams(location.search).get("job");
+  if (!S.jobId || !/^[a-f0-9]{12}$/.test(S.jobId)) {
+    fail('Open a song in the <a href="/" style="color:var(--accent)">studio</a> first, then choose <b>Remix</b> on its Sections bar.');
+    return;
+  }
+  let data;
+  try {
+    [data] = await Promise.all([
+      api(`/api/jobs/${S.jobId}/remixes`),
+      fetch(`/api/jobs/${S.jobId}/stems/beats.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+        .then((g) => { S.beats = Array.isArray(g?.beats) ? g.beats : []; }),
+    ]);
+  } catch (e) {
+    fail(`This song could not be opened (${esc(e.message)}). It may still be processing. <a href="/" style="color:var(--accent)">Back to the studio</a>`);
+    return;
+  }
+  S.song = data.song;
+  S.remixes = data.remixes;
+  el.title.textContent = S.song.title || "Untitled";
+  document.title = `Remix · ${S.song.title || "StemDeck"}`;
+  el.bpm.textContent = bpmText();
+
+  player = createRemixPlayer({ onTime, onEnded });
+  wireTop();
+  wireLane();
+  wireSource();
+  wireInspector();
+  wireMixer();
+  wireKeys();
+
+  el.loadingText.textContent = "Loading stems…";
+  const ok = await player.load(S.song.stems, (done, all) => {
+    el.loadingText.textContent = `Loading stems… ${done} / ${all}`;
+  });
+  if (!ok) {
+    fail('The stems could not be loaded. <a href="/" style="color:var(--accent)">Back to the studio</a>');
+    return;
+  }
+  if (!S.song.duration) S.song.duration = player.bufferDuration();
+
+  if (!S.remixes.length) {
+    await newRemix({ name: "Remix 1" });
+  } else {
+    let last = null;
+    try { last = localStorage.getItem(lastKey()); } catch { /* private mode */ }
+    openRemix(S.remixes.find((r) => r.id === last) || S.remixes[0]);
+  }
+  el.loading.classList.add("hidden");
+  if (!S.song.has_beats) toast(`This song has no beat grid, so bars are counted at ${S.song.bpm || 120} BPM.`, { ms: 5000 });
+
+  // Waveforms arrive after the page is usable.
+  player.envelopes(ENV_RATE).then((envs) => {
+    S.envs = envs;
+    let max = 0;
+    const len = Math.max(...[...envs.values()].map((e) => e.length));
+    for (let i = 0; i < len; i++) {
+      let sum = 0;
+      for (const e of envs.values()) sum += e[i] || 0;
+      if (sum > max) max = sum;
+    }
+    S.envMax = max || 1;
+    renderSource();
+    renderArrangement();
+  });
+}
+
+init();
+
+// For debugging in the console.
+window.__remix = { S, get player() { return player; }, defaultStarts, clampBars };

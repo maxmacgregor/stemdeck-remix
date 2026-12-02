@@ -10,6 +10,7 @@ from app.api.jobs import router as jobs_router
 from app.api.playlist import router as playlist_router
 from app.api.qr import router as qr_router
 from app.api.queue import router as queue_router
+from app.api.remix import router as remix_router
 from app.api.search import router as search_router
 from app.api.stems import router as stems_router
 from app.api.suggest import router as suggest_router
@@ -21,6 +22,7 @@ router.include_router(config_router, tags=["config"])
 router.include_router(jobs_router, prefix="/jobs", tags=["jobs"])
 router.include_router(takes_router, prefix="/jobs", tags=["takes"])
 router.include_router(backing_router, prefix="/jobs", tags=["jobs"])
+router.include_router(remix_router, prefix="/jobs", tags=["remix"])
 router.include_router(events_router, tags=["events"])
 router.include_router(stems_router, tags=["stems"])
 router.include_router(suggest_router, tags=["suggest"])

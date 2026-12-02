@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Remix · StemDeck</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/css/variables.css" />
+    <link rel="stylesheet" href="/css/remix.css" />
+  </head>
+  <body>
+    <div class="rx" id="rx">
+      <!-- Top bar: the song, which remix, saving, export -->
+      <header class="rx-top">
+        <a class="rx-btn rx-back" href="/" id="rxBack" title="Back to the studio">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          Studio
+        </a>
+        <div class="rx-song">
+          <div class="rx-eyebrow">Remix</div>
+          <div class="rx-title" id="rxTitle">Loading…</div>
+        </div>
+        <div class="rx-remixes">
+          <select id="rxRemixSelect" class="rx-select" aria-label="Open a remix"></select>
+          <input id="rxRemixName" class="rx-input rx-name" type="text" maxlength="60" aria-label="Remix name" spellcheck="false" />
+          <button class="rx-btn" id="rxNew" type="button" title="New remix from the song's sections">New</button>
+          <button class="rx-btn" id="rxCopyRemix" type="button" title="Make a copy of this remix">Copy</button>
+          <button class="rx-btn rx-danger" id="rxDelete" type="button" title="Delete this remix">Delete</button>
+        </div>
+        <span class="rx-save" id="rxSave" aria-live="polite"></span>
+        <div class="rx-export">
+          <button class="rx-btn rx-primary" id="rxExport" type="button" aria-haspopup="menu" aria-expanded="false">
+            Export
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div class="rx-menu hidden" id="rxExportMenu" role="menu">
+            <button type="button" role="menuitem" data-ext="wav">WAV <span>lossless</span></button>
+            <button type="button" role="menuitem" data-ext="mp3">MP3 <span>320 kbps</span></button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Transport and tools -->
+      <div class="rx-transport">
+        <button class="rx-icon-btn rx-play" id="rxPlay" type="button" title="Play / pause (Space)" aria-label="Play">
+          <svg class="i-play" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5v14l12-7z" fill="currentColor"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/></svg>
+        </button>
+        <button class="rx-icon-btn" id="rxToStart" type="button" title="Back to the start (Home)" aria-label="Back to the start">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M6 5h2v14H6zM20 5v14L9 12z" fill="currentColor"/></svg>
+        </button>
+        <div class="rx-time"><span id="rxTime">0:00</span><span class="rx-time-sep">/</span><span id="rxTotal">0:00</span></div>
+        <button class="rx-btn rx-toggle" id="rxLoop" type="button" title="Loop the selected clips (L)" aria-pressed="false">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>
+          Loop
+        </button>
+        <span class="rx-divider"></span>
+        <button class="rx-icon-btn" id="rxUndo" type="button" title="Undo (Ctrl+Z)" aria-label="Undo">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
+        </button>
+        <button class="rx-icon-btn" id="rxRedo" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg>
+        </button>
+        <span class="rx-divider"></span>
+        <div class="rx-grid" title="How the song's beats are counted into bars. Every clip edge sits on a bar line.">
+          <label for="rxBpb">Bar</label>
+          <select id="rxBpb" class="rx-select rx-select-sm"></select>
+          <span class="rx-grid-label">Downbeat</span>
+          <button class="rx-icon-btn rx-sm" id="rxDownPrev" type="button" title="Move the bar lines a beat earlier" aria-label="Downbeat earlier">‹</button>
+          <span class="rx-downbeat" id="rxDownbeat">1</span>
+          <button class="rx-icon-btn rx-sm" id="rxDownNext" type="button" title="Move the bar lines a beat later" aria-label="Downbeat later">›</button>
+          <span class="rx-bpm" id="rxBpm"></span>
+        </div>
+        <span class="rx-spacer"></span>
+        <div class="rx-zoom">
+          <button class="rx-icon-btn rx-sm" id="rxZoomOut" type="button" title="Zoom out (−)" aria-label="Zoom out">−</button>
+          <button class="rx-btn rx-sm-text" id="rxZoomFit" type="button" title="Fit the remix to the window (0)">Fit</button>
+          <button class="rx-icon-btn rx-sm" id="rxZoomIn" type="button" title="Zoom in (+)" aria-label="Zoom in">+</button>
+        </div>
+        <button class="rx-icon-btn" id="rxHelpBtn" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+      </div>
+
+      <!-- The original song: the palette clips come from -->
+      <section class="rx-panel rx-source-panel">
+        <div class="rx-panel-head">
+          <h2>Original song</h2>
+          <span class="rx-hint">Drag a section, or drag across the waveform to pick bars, down into the arrangement. Click to listen. Double-click a section to add it to the end.</span>
+          <button class="rx-btn rx-sm-text hidden" id="rxSrcAdd" type="button" title="Add the selected bars to the end of the arrangement">Add bars ↓</button>
+        </div>
+        <div class="rx-source" id="rxSource">
+          <div class="rx-src-sections" id="rxSrcSections"></div>
+          <div class="rx-src-wave-wrap" id="rxSrcWaveWrap">
+            <canvas id="rxSrcWave"></canvas>
+            <div class="rx-src-sel hidden" id="rxSrcSel"><span id="rxSrcSelLabel"></span></div>
+            <div class="rx-src-playhead hidden" id="rxSrcPlayhead"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- The arrangement: the remix itself -->
+      <section class="rx-panel rx-arr-panel">
+        <div class="rx-panel-head">
+          <h2>Arrangement</h2>
+          <span class="rx-hint" id="rxArrMeta"></span>
+          <span class="rx-spacer"></span>
+          <button class="rx-btn rx-sm-text" id="rxReset" type="button" title="Start this remix again from the song as it is">Reset to original</button>
+        </div>
+        <div class="rx-arr-scroll" id="rxArrScroll">
+          <div class="rx-arr-inner" id="rxArrInner">
+            <div class="rx-ruler" id="rxRuler"></div>
+            <div class="rx-loop-band hidden" id="rxLoopBand"></div>
+            <div class="rx-lane" id="rxLane"></div>
+            <div class="rx-caret hidden" id="rxCaret"></div>
+            <div class="rx-playhead" id="rxPlayhead"></div>
+          </div>
+          <div class="rx-empty hidden" id="rxEmpty">Drag sections from the original song here to build your remix.</div>
+        </div>
+      </section>
+
+      <!-- Selected clip and the remix's mix -->
+      <section class="rx-bottom">
+        <div class="rx-panel rx-inspector" id="rxInspector"></div>
+        <div class="rx-panel rx-mixer">
+          <div class="rx-panel-head"><h2>Mix</h2><span class="rx-hint">Whole remix</span></div>
+          <div id="rxMixer"></div>
+        </div>
+      </section>
+
+      <div class="rx-loading" id="rxLoading">
+        <div class="rx-loading-box">
+          <div class="rx-spinner"></div>
+          <div id="rxLoadingText">Loading the song…</div>
+        </div>
+      </div>
+      <div class="rx-toast hidden" id="rxToast" role="status"></div>
+      <div class="rx-ctx hidden" id="rxCtx" role="menu"></div>
+      <div class="rx-ghost hidden" id="rxGhost"></div>
+
+      <dialog class="rx-help" id="rxHelp">
+        <h3>Keyboard shortcuts</h3>
+        <dl>
+          <dt>Space</dt><dd>Play / pause</dd>
+          <dt>Home</dt><dd>Back to the start</dd>
+          <dt>Click / Shift / Ctrl+click</dt><dd>Select a clip / a run of clips / one more clip</dd>
+          <dt>Drag a clip</dt><dd>Move it (hold Alt to drop a copy)</dd>
+          <dt>Drag a clip's edge</dt><dd>Trim or extend it, bar by bar</dd>
+          <dt>Ctrl+C / Ctrl+X / Ctrl+V</dt><dd>Copy / cut / paste after the selection</dd>
+          <dt>Ctrl+D</dt><dd>Duplicate the selection</dd>
+          <dt>S</dt><dd>Split the clip under the playhead</dd>
+          <dt>Shift+S</dt><dd>Split the selected clips in half</dd>
+          <dt>Delete</dt><dd>Remove the selection</dd>
+          <dt>Alt+← / Alt+→</dt><dd>Move the selection one place</dd>
+          <dt>← / →</dt><dd>Select the previous / next clip</dd>
+          <dt>Ctrl+A</dt><dd>Select every clip</dd>
+          <dt>L</dt><dd>Loop the selection</dd>
+          <dt>Ctrl+Z / Ctrl+Shift+Z</dt><dd>Undo / redo</dd>
+          <dt>+ / − / 0</dt><dd>Zoom in / out / fit</dd>
+          <dt>Double-click a clip</dt><dd>Rename it</dd>
+        </dl>
+        <form method="dialog"><button class="rx-btn">Close</button></form>
+      </dialog>
+    </div>
+    <script type="module" src="/js/remix/remixApp.js"></script>
+  </body>
+</html>

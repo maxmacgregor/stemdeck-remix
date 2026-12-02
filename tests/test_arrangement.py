@@ -1,0 +1,114 @@
+"""The remix model (app/core/arrangement.py): bar grid, cleaning, storage."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from app.core import arrangement
+
+CASES = json.loads((Path(__file__).parent / "fixtures" / "remix_grid_cases.json").read_text())[
+    "cases"
+]
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
+def test_bar_starts_matches_the_shared_cases(case):
+    got = arrangement.bar_starts(case["beats"], case["duration"], case["grid"], case["bpm"])
+    assert got == pytest.approx(case["expected"])
+
+
+def _clip(cid="c1", **kw):
+    return {"id": cid, "label": "Verse", "from_bar": 0, "to_bar": 4, **kw}
+
+
+def test_a_clip_is_cleaned_to_its_known_fields():
+    clip = arrangement.clean_clip(
+        _clip(mute=["vocals", "kazoo", "drums", "vocals"], gain_db=99, extra="x", color="red")
+    )
+    assert clip == {
+        "id": "c1",
+        "label": "Verse",
+        "color": arrangement.DEFAULT_COLOR,
+        "from_bar": 0,
+        "to_bar": 4,
+        "mute": ["vocals", "drums"],
+        "gain_db": arrangement.MAX_GAIN_DB,
+        "fade_in": 0.0,
+        "fade_out": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        "clip",
+        {"id": "c1", "from_bar": 4, "to_bar": 4},
+        {"id": "c1", "from_bar": 4, "to_bar": 2},
+        {"id": "c1", "from_bar": -1, "to_bar": 2},
+        {"id": "bad id!", "from_bar": 0, "to_bar": 2},
+        {"id": "c1", "from_bar": True, "to_bar": 2},
+        {"id": "c1", "from_bar": "0", "to_bar": 2},
+    ],
+)
+def test_a_clip_that_is_not_one_is_dropped(bad):
+    assert arrangement.clean_clip(bad) is None
+
+
+def test_fades_never_overlap_or_outrun_the_clip():
+    clip = arrangement.clean_clip(_clip(fade_in=3, fade_out=3))
+    assert clip["fade_in"] == 3 and clip["fade_out"] == 1
+
+
+def test_a_damaged_remix_list_keeps_what_it_can():
+    good = {"id": "abc", "name": "Edit", "clips": [_clip(), _clip(), _clip("c2", to_bar=8)]}
+    out = arrangement.clean_remixes([good, {"id": "abc"}, "junk", {"id": "UPPER"}])
+    assert len(out) == 1
+    assert [c["id"] for c in out[0]["clips"]] == ["c1", "c2"]
+    assert out[0]["grid"] == {"beats_per_bar": 4, "downbeat": 0}
+    assert arrangement.clean_remixes({"not": "a list"}) == []
+
+
+def test_the_mix_keeps_only_what_differs_from_unity():
+    mix = arrangement.clean_mix(
+        {"vocals": {"gain_db": 0, "mute": True}, "drums": {"gain_db": 0}, "bass": {"gain_db": -6}}
+    )
+    assert mix == {
+        "vocals": {"gain_db": 0.0, "mute": True},
+        "bass": {"gain_db": -6.0, "mute": False},
+    }
+
+
+def test_clip_spans_clamp_to_the_song():
+    starts = [0.0, 2.0, 4.0, 6.0]
+    clips = [_clip(from_bar=1, to_bar=2), _clip(from_bar=2, to_bar=9), _clip(from_bar=7, to_bar=9)]
+    assert arrangement.clip_spans(clips, starts) == [(2.0, 4.0), (4.0, 6.0), (4.0, 6.0)]
+
+
+def test_storage_round_trip(tmp_path):
+    made = arrangement.create_remix(tmp_path, {"name": "  Extended\tedit ", "clips": [_clip()]})
+    assert made["name"] == "Extended edit"
+    assert made["created_at"] > 0
+    saved = arrangement.save_remix(tmp_path, made["id"], {"name": "Radio", "clips": []})
+    assert saved["name"] == "Radio" and saved["created_at"] == made["created_at"]
+    assert arrangement.load_remixes(tmp_path) == [saved]
+    assert arrangement.save_remix(tmp_path, "nope", {}) is None
+    assert arrangement.delete_remix(tmp_path, made["id"]) is True
+    assert arrangement.delete_remix(tmp_path, made["id"]) is False
+    assert arrangement.load_remixes(tmp_path) == []
+
+
+def test_an_unreadable_file_reads_as_no_remixes(tmp_path):
+    (tmp_path / arrangement.REMIXES_FILE).write_text("{not json")
+    assert arrangement.load_remixes(tmp_path) == []
+
+
+def test_the_remix_limit_holds(tmp_path, monkeypatch):
+    monkeypatch.setattr(arrangement, "MAX_REMIXES", 2)
+    arrangement.create_remix(tmp_path, {})
+    arrangement.create_remix(tmp_path, {})
+    with pytest.raises(arrangement.RemixLimitError):
+        arrangement.create_remix(tmp_path, {})

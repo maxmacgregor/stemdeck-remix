@@ -1,0 +1,422 @@
+// remixPlayer.js: plays a remix from the song's decoded stems, gaplessly.
+//
+// The editor hands it a timeline of segments (remixModel.segments): stretches
+// of the original song laid end to end. Nothing is rendered ahead: a scheduler
+// looks LOOKAHEAD seconds ahead on the AudioContext clock and starts one
+// AudioBufferSourceNode per stem per stretch, back to back. So an edit is heard
+// at once: the timeline is swapped and playback carries on from where it was.
+//
+// Joins match the server's renderer (app/pipeline/remix_render.py): every join
+// is a crossfade XFADE_SEC long, centred on the join. Where the music jumps to
+// another place it is equal power; where it carries straight on in the original
+// (only the mutes or level change) it is linear, which on the same audio adds
+// back to exactly the original.
+//
+// Graph, per stem:  source -> clip gain (level, fades) -> join gain (crossfade)
+//                   -> run gain (one per play, to stop cleanly) -> stem bus
+//                   (base mix: level, mute, solo) -> master -> destination
+
+import { XFADE_SEC } from "./remixModel.js";
+
+const LOOKAHEAD = 1.5; // seconds scheduled ahead of the clock
+const TICK_MS = 100;
+const H = XFADE_SEC / 2;
+const START_FADE = 0.005;
+const STOP_FADE = 0.012;
+const CURVE_N = 64;
+
+const curve = (fn) => Float32Array.from({ length: CURVE_N }, (_, i) => fn(i / (CURVE_N - 1)));
+const CURVES = {
+  cut: { in: curve((x) => Math.sin((x * Math.PI) / 2)), out: curve((x) => Math.cos((x * Math.PI) / 2)) },
+  cont: { in: curve((x) => x), out: curve((x) => 1 - x) },
+};
+
+const dbToGain = (db) => (db <= -60 ? 0 : 10 ** (db / 20));
+
+export function createRemixPlayer({ onTime, onEnded } = {}) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx;
+  try {
+    ctx = new AC({ sampleRate: 44100, latencyHint: "interactive" });
+  } catch {
+    ctx = new AC();
+  }
+  const master = ctx.createGain();
+  master.connect(ctx.destination);
+
+  const buffers = new Map();
+  const buses = new Map();
+  const mix = new Map(); // stem -> { gainDb, mute }
+  let solo = new Set();
+
+  let segs = [];
+  let total = 0;
+  let loop = null; // { start, end } in timeline seconds
+  let stopAt = null;
+  let playing = false;
+  let pausedPos = 0;
+  let run = null;
+  let timer = 0;
+  let raf = 0;
+
+  // ─── Loading ───────────────────────────────────────────────
+
+  async function load(stems, onProgress) {
+    let done = 0;
+    await Promise.all(stems.map(async (s) => {
+      try {
+        const res = await fetch(s.url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = await ctx.decodeAudioData(await res.arrayBuffer());
+        buffers.set(s.name, buf);
+        const bus = ctx.createGain();
+        bus.connect(master);
+        buses.set(s.name, bus);
+        applyBus(s.name);
+      } catch (e) {
+        console.warn(`[remix] could not load ${s.name}:`, e);
+      } finally {
+        onProgress?.(++done, stems.length);
+      }
+    }));
+    return buffers.size > 0;
+  }
+
+  // ─── Base mix ──────────────────────────────────────────────
+
+  function applyBus(name) {
+    const bus = buses.get(name);
+    if (!bus) return;
+    const m = mix.get(name) || { gainDb: 0, mute: false };
+    const audible = solo.size ? solo.has(name) : !m.mute;
+    bus.gain.setTargetAtTime(audible ? dbToGain(m.gainDb) : 0, ctx.currentTime, 0.01);
+  }
+
+  function setStemMix(name, { gainDb = 0, mute = false }) {
+    mix.set(name, { gainDb, mute });
+    applyBus(name);
+  }
+
+  function setSolo(names) {
+    solo = new Set(names);
+    for (const name of buses.keys()) applyBus(name);
+  }
+
+  // ─── Position ──────────────────────────────────────────────
+
+  function position() {
+    if (!playing || !run) return pausedPos;
+    const now = ctx.currentTime;
+    const { anchors } = run;
+    let a = anchors[0];
+    for (let i = anchors.length - 1; i >= 0; i--) {
+      if (anchors[i].ctx <= now) { a = anchors[i]; break; }
+    }
+    if (!a) return run.startPos;
+    // Drop anchors the clock has passed, keeping the one in force.
+    const keep = anchors.indexOf(a);
+    if (keep > 8) anchors.splice(0, keep);
+    return Math.min(a.end, a.pos + Math.max(0, now - a.ctx));
+  }
+
+  // ─── Scheduling ────────────────────────────────────────────
+
+  function segIndexAt(pos) {
+    for (let i = 0; i < segs.length; i++) if (pos < segs[i].at + segs[i].len - 1e-9) return i;
+    return -1;
+  }
+
+  function limitPos() {
+    if (loop) return loop.end;
+    return stopAt != null ? Math.min(stopAt, total) : total;
+  }
+
+  function newRun(startPos) {
+    const stemGains = new Map();
+    for (const [name, bus] of buses) {
+      const g = ctx.createGain();
+      g.connect(bus);
+      stemGains.set(name, g);
+    }
+    return {
+      startPos,
+      cursorPos: startPos,
+      cursorCtx: ctx.currentTime + 0.03,
+      first: true,
+      wrapped: false,
+      anchors: [],
+      sources: [],
+      stemGains,
+      endCtx: null,
+    };
+  }
+
+  function schedulePiece(seg, from, to, inKind, outKind) {
+    const pre = inKind === "start" ? 0 : H;
+    const post = outKind === "end" ? 0 : H;
+    let ctxFrom = run.cursorCtx - pre;
+    let srcFrom = seg.srcStart + (from - seg.at) - pre;
+    let dur = to - from + pre + post;
+    // Before the song starts there is nothing to read: start that much later.
+    if (srcFrom < 0) { ctxFrom -= srcFrom; dur += srcFrom; srcFrom = 0; }
+    const now = ctx.currentTime;
+    if (ctxFrom < now) { const skip = now - ctxFrom; ctxFrom = now; srcFrom += skip; dur -= skip; }
+    if (dur <= 0.002) return;
+    const ctxTo = ctxFrom + dur;
+    const body = to - from;
+    const xfade = Math.min(2 * H, body / 2 + Math.min(pre, post));
+
+    // The clip's own level and fades, as a function of time within the segment.
+    const g = (x) => {
+      let v = seg.gain;
+      if (seg.fadeIn > 0 && x < seg.fadeIn) v *= Math.max(0, x / seg.fadeIn);
+      if (seg.fadeOut > 0 && x > seg.len - seg.fadeOut) v *= Math.max(0, (seg.len - x) / seg.fadeOut);
+      return v;
+    };
+    const x0 = from - seg.at;
+    const x1 = to - seg.at;
+    const atX = (x) => run.cursorCtx + (x - x0);
+
+    for (const [name, buf] of buffers) {
+      if (seg.mute.includes(name)) continue;
+      const out = run.stemGains.get(name);
+      if (!out) continue;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const cg = ctx.createGain();
+      const xg = ctx.createGain();
+      src.connect(cg).connect(xg).connect(out);
+
+      // Clip level and fades.
+      cg.gain.setValueAtTime(g(x0), ctxFrom);
+      if (seg.fadeIn > 0 && x0 < seg.fadeIn) {
+        cg.gain.linearRampToValueAtTime(g(Math.min(seg.fadeIn, x1)), atX(Math.min(seg.fadeIn, x1)));
+      }
+      const foStart = seg.len - seg.fadeOut;
+      if (seg.fadeOut > 0 && x1 > foStart) {
+        if (x0 < foStart) cg.gain.setValueAtTime(g(foStart), atX(foStart));
+        cg.gain.linearRampToValueAtTime(g(x1), atX(x1));
+      }
+
+      // The join halves.
+      if (inKind === "start") {
+        xg.gain.setValueAtTime(0, ctxFrom);
+        xg.gain.linearRampToValueAtTime(1, ctxFrom + START_FADE);
+      } else {
+        xg.gain.setValueCurveAtTime(CURVES[inKind].in, ctxFrom, xfade);
+      }
+      if (outKind !== "end") {
+        xg.gain.setValueCurveAtTime(CURVES[outKind].out, Math.max(ctxFrom + xfade, ctxTo - xfade), xfade);
+      }
+
+      src.start(ctxFrom, srcFrom, dur);
+      run.sources.push({ src, ctxTo });
+    }
+  }
+
+  function scheduleAhead() {
+    if (!run) return;
+    const horizon = ctx.currentTime + LOOKAHEAD;
+    let guard = 0;
+    while (run.cursorCtx < horizon && guard++ < 64) {
+      const limit = limitPos();
+      if (run.cursorPos >= limit - 1e-6) {
+        if (loop && loop.end - loop.start > 0.05) {
+          run.cursorPos = loop.start;
+          run.wrapped = true;
+          continue;
+        }
+        run.endCtx = run.cursorCtx;
+        break;
+      }
+      const i = segIndexAt(run.cursorPos);
+      if (i < 0) { run.endCtx = run.cursorCtx; break; }
+      const seg = segs[i];
+      const segEnd = seg.at + seg.len;
+      const to = Math.min(segEnd, limit);
+      const atSegStart = Math.abs(run.cursorPos - seg.at) < 1e-9;
+
+      let inKind = "start";
+      if (!run.first) inKind = run.wrapped ? "cut" : atSegStart && seg.xIn ? "cut" : "cont";
+      let outKind;
+      if (loop && Math.abs(to - loop.end) < 1e-9) outKind = "cut";
+      else if (to >= limit - 1e-9) outKind = "end";
+      else outKind = seg.xOut ? "cut" : "cont";
+
+      schedulePiece(seg, run.cursorPos, to, inKind, outKind);
+      run.anchors.push({ ctx: run.cursorCtx, pos: run.cursorPos, end: to });
+      run.cursorCtx += to - run.cursorPos;
+      run.cursorPos = to;
+      run.first = false;
+      run.wrapped = false;
+    }
+    // Forget sources that have finished.
+    const now = ctx.currentTime;
+    run.sources = run.sources.filter((s) => s.ctxTo > now - 0.5);
+  }
+
+  function stopRun() {
+    if (!run) return;
+    const old = run;
+    run = null;
+    const now = ctx.currentTime;
+    for (const g of old.stemGains.values()) {
+      g.gain.cancelScheduledValues(now);
+      g.gain.setValueAtTime(g.gain.value, now);
+      g.gain.linearRampToValueAtTime(0, now + STOP_FADE);
+    }
+    for (const { src } of old.sources) {
+      try { src.stop(now + STOP_FADE + 0.005); } catch { /* already stopped */ }
+    }
+    setTimeout(() => {
+      for (const g of old.stemGains.values()) { try { g.disconnect(); } catch { /* gone */ } }
+    }, 200);
+  }
+
+  function startRun(pos) {
+    run = newRun(pos);
+    scheduleAhead();
+  }
+
+  function tick() {
+    if (!playing) return;
+    scheduleAhead();
+    if (run?.endCtx != null && ctx.currentTime >= run.endCtx) {
+      const end = limitPos();
+      stopRun();
+      playing = false;
+      pausedPos = end;
+      clearInterval(timer);
+      cancelAnimationFrame(raf);
+      onTime?.(pausedPos);
+      onEnded?.();
+    }
+  }
+
+  function frame() {
+    if (!playing) return;
+    onTime?.(position());
+    raf = requestAnimationFrame(frame);
+  }
+
+  // ─── Transport ─────────────────────────────────────────────
+
+  function play(from) {
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    let pos = from ?? pausedPos;
+    if (pos >= limitPos() - 0.01) pos = loop ? loop.start : 0;
+    if (loop && (pos < loop.start || pos >= loop.end)) pos = loop.start;
+    stopRun();
+    playing = true;
+    startRun(Math.max(0, pos));
+    clearInterval(timer);
+    timer = setInterval(tick, TICK_MS);
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(frame);
+  }
+
+  function pause() {
+    if (!playing) return;
+    pausedPos = position();
+    playing = false;
+    stopRun();
+    clearInterval(timer);
+    cancelAnimationFrame(raf);
+    onTime?.(pausedPos);
+  }
+
+  function seek(pos) {
+    const p = Math.max(0, Math.min(total, pos));
+    if (playing) {
+      stopRun();
+      startRun(p);
+    } else {
+      pausedPos = p;
+    }
+    onTime?.(p);
+  }
+
+  /** Swap the timeline. Playing carries on from the same position. */
+  function setTimeline(nextSegs, nextTotal, { keepPosition = true } = {}) {
+    const pos = keepPosition ? position() : 0;
+    segs = nextSegs;
+    total = nextTotal;
+    if (playing) {
+      stopRun();
+      startRun(Math.min(pos, Math.max(0, total - 0.001)));
+    } else {
+      pausedPos = Math.min(pos, total);
+    }
+  }
+
+  function setLoop(range) {
+    const next = range && range.end - range.start > 0.05 ? { start: range.start, end: range.end } : null;
+    const same = (!next && !loop) || (next && loop
+      && Math.abs(next.start - loop.start) < 1e-9 && Math.abs(next.end - loop.end) < 1e-9);
+    if (same) return;
+    loop = next;
+    if (playing) {
+      const pos = position();
+      stopRun();
+      startRun(loop && (pos < loop.start || pos >= loop.end) ? loop.start : pos);
+    }
+  }
+
+  function setStopAt(t) {
+    stopAt = t;
+  }
+
+  // ─── Visuals ───────────────────────────────────────────────
+
+  /**
+   * Peak envelopes per stem, `rate` points a second: Map<name, Float32Array>.
+   * Worked through in slices so a long song never blocks the page.
+   */
+  async function envelopes(rate = 100) {
+    const out = new Map();
+    for (const [name, buf] of buffers) {
+      const hop = Math.max(1, Math.round(buf.sampleRate / rate));
+      const n = Math.ceil(buf.length / hop);
+      const env = new Float32Array(n);
+      const chans = [];
+      for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
+      for (let i = 0; i < n; i++) {
+        let m = 0;
+        const a = i * hop;
+        const b = Math.min(buf.length, a + hop);
+        for (const ch of chans) {
+          for (let j = a; j < b; j += 4) {
+            const v = ch[j] < 0 ? -ch[j] : ch[j];
+            if (v > m) m = v;
+          }
+        }
+        env[i] = m;
+        if (i % 20000 === 19999) await new Promise((r) => setTimeout(r, 0));
+      }
+      out.set(name, env);
+    }
+    return out;
+  }
+
+  return {
+    load,
+    play,
+    pause,
+    seek,
+    setTimeline,
+    setLoop,
+    setStopAt,
+    setStemMix,
+    setSolo,
+    position,
+    envelopes,
+    isPlaying: () => playing,
+    duration: () => total,
+    stems: () => [...buffers.keys()],
+    bufferDuration: () => Math.max(0, ...[...buffers.values()].map((b) => b.duration)),
+    destroy() {
+      pause();
+      ctx.close().catch(() => {});
+    },
+  };
+}
