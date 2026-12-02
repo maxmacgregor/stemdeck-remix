@@ -386,6 +386,97 @@ export function nudgeClips(clips, ids, dir) {
   return moveClips(clips, ids, dir < 0 ? first - 1 : last + 2);
 }
 
+// ─── Remix bars and snapping ─────────────────────────────────
+
+/**
+ * The remix's own bar lines: the remix time of every bar line, clip edges
+ * included, then the end. Remix bar j runs from times[j] to times[j + 1].
+ * `firsts[i]` is the remix bar that layout item i starts on.
+ */
+export function remixBarLines(lay, starts) {
+  const times = [];
+  const firsts = [];
+  for (const it of lay.items) {
+    firsts.push(times.length);
+    for (let k = it.fromBar; k < it.toBar; k++) times.push(it.at + starts[k] - it.srcStart);
+  }
+  times.push(lay.total);
+  return { times, firsts };
+}
+
+/**
+ * The bar lines a pointer snaps to, as sorted bar indices: within each span
+ * [a, b) every `snap`-th bar counted from its start, and both its edges. Spans
+ * are clips in the remix, or sections in the original, so a 4-bar snap counts
+ * phrases from where each one starts.
+ */
+export function snapLines(spans, snap = 1) {
+  const step = Math.max(1, Math.floor(snap) || 1);
+  const out = new Set();
+  for (const [a, b] of spans) {
+    for (let j = a; j < b; j += step) out.add(j);
+    out.add(b);
+  }
+  return [...out].sort((x, y) => x - y);
+}
+
+/** The snap line (a bar index from `lines`) nearest time `t`, given each bar's time. */
+export function nearestLine(lines, times, t) {
+  if (!lines.length) return 0;
+  const at = lines.map((j) => times[Math.min(j, times.length - 1)]);
+  return lines[nearestBar(at, t)];
+}
+
+/**
+ * Split the clips so remix bars [ra, rb) are clips of their own, and return
+ * the ids of the clips that now make up that range, in order. The cuts land
+ * on the remix's bar lines, so nothing moves and nothing is heard differently.
+ */
+export function splitRange(clips, starts, ra, rb) {
+  let next = clips;
+  for (const cut of [ra, rb]) {
+    let off = 0;
+    for (const c of next) {
+      const [a, b] = clampBars(c, starts);
+      const len = b - a;
+      if (cut > off && cut < off + len) {
+        next = splitClip(next, c.id, a + (cut - off))?.clips ?? next;
+        break;
+      }
+      off += len;
+    }
+  }
+  const ids = [];
+  let off = 0;
+  for (const c of next) {
+    const [a, b] = clampBars(c, starts);
+    if (off >= ra && off + (b - a) <= rb) ids.push(c.id);
+    off += b - a;
+  }
+  return { clips: next, ids };
+}
+
+/**
+ * A trimmed clip edge on the snap: the clip's length is kept a whole number of
+ * `snap`s, counted from the edge that stays put. `bar` is where the pointer
+ * is; `n` is the number of bars in the song.
+ */
+export function snapTrim(clip, edge, bar, snap, n) {
+  const step = Math.max(1, Math.floor(snap) || 1);
+  if (edge === "r") {
+    const fixed = clip.from_bar;
+    const k = Math.max(1, Math.round((bar - fixed) / step));
+    let to = fixed + k * step;
+    if (to > n) to = Math.max(fixed + 1, n);
+    return { to_bar: to };
+  }
+  const fixed = clip.to_bar;
+  const k = Math.max(1, Math.round((fixed - bar) / step));
+  let from = fixed - k * step;
+  if (from < 0) from = Math.min(fixed - 1, 0);
+  return { from_bar: from };
+}
+
 // ─── Undo history ────────────────────────────────────────────
 
 export function createHistory(initial, limit = 200) {

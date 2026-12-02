@@ -29,13 +29,18 @@ import {
   makeClip,
   moveClips,
   nearestBar,
+  nearestLine,
   nudgeClips,
+  remixBarLines,
   removeClips,
   sectionBars,
   sectionNames,
   segments,
+  snapLines,
+  snapTrim,
   splitClip,
   splitClipsInHalf,
+  splitRange,
   STEM_ORDER,
   updateClip,
 } from "./remixModel.js";
@@ -51,6 +56,8 @@ const SAVE_DELAY = 700;
 const DRAG_THRESHOLD = 4;
 const MIN_PPS = 2;
 const MAX_PPS = 400;
+const SNAP_KEY = "stemdeck.remix.snap";
+const SNAP_SIZES = [1, 2, 4, 8, 16];
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -60,7 +67,7 @@ const el = {
   play: $("rxPlay"), toStart: $("rxToStart"), time: $("rxTime"), total: $("rxTotal"), loop: $("rxLoop"),
   undo: $("rxUndo"), redo: $("rxRedo"), bpb: $("rxBpb"), downPrev: $("rxDownPrev"), downNext: $("rxDownNext"),
   downbeat: $("rxDownbeat"), bpm: $("rxBpm"), zoomIn: $("rxZoomIn"), zoomOut: $("rxZoomOut"), zoomFit: $("rxZoomFit"),
-  helpBtn: $("rxHelpBtn"), help: $("rxHelp"),
+  helpBtn: $("rxHelpBtn"), help: $("rxHelp"), snap: $("rxSnap"), range: $("rxRange"), rangeLabel: $("rxRangeLabel"),
   srcSections: $("rxSrcSections"), srcWrap: $("rxSrcWaveWrap"), srcWave: $("rxSrcWave"),
   srcSel: $("rxSrcSel"), srcSelLabel: $("rxSrcSelLabel"), srcPlayhead: $("rxSrcPlayhead"), srcAdd: $("rxSrcAdd"),
   arrMeta: $("rxArrMeta"), reset: $("rxReset"), scroll: $("rxArrScroll"), inner: $("rxArrInner"),
@@ -79,6 +86,9 @@ const S = {
   starts: [0, 0],
   lay: { items: [], total: 0 },
   segs: [],
+  rbars: { times: [0], firsts: [] }, // the remix's bar lines (remixBarLines)
+  snap: 1, // bars: what the ruler, trims and picked bars snap to
+  range: null, // [fromBar, toBar) of the remix, picked on the ruler
   selected: new Set(),
   anchor: null,
   clipboard: [],
@@ -149,6 +159,19 @@ function recompute() {
   S.starts = barStarts(S.beats, songDuration(), S.current.grid, S.song?.bpm);
   S.lay = layout(S.current.clips, S.starts);
   S.segs = segments(S.lay);
+  S.rbars = remixBarLines(S.lay, S.starts);
+  if (S.range && S.range[1] > S.rbars.times.length - 1) S.range = null;
+}
+
+/** Bars of the remix the pointer snaps to: every `snap` bars from each clip's start. */
+function arrSnapLines() {
+  const { firsts } = S.rbars;
+  return snapLines(S.lay.items.map((it, i) => [firsts[i], firsts[i] + it.toBar - it.fromBar]), S.snap);
+}
+
+/** Bars of the original the pointer snaps to: every `snap` bars from each section's start. */
+function srcSnapLines() {
+  return snapLines(clipsFromSections(S.song?.sections, S.starts).map((c) => [c.from_bar, c.to_bar]), S.snap);
 }
 
 /** Show a state without an undo step (a drag in progress). */
@@ -169,7 +192,7 @@ function commit(patch, { select } = {}) {
     grid: patch.grid ?? S.current.grid,
   };
   S.history.push(next);
-  if (select) { S.selected = new Set(select); S.anchor = select[select.length - 1] ?? null; }
+  if (select) { S.selected = new Set(select); S.anchor = select[select.length - 1] ?? null; S.range = null; }
   preview(next);
   scheduleSave();
 }
@@ -253,6 +276,7 @@ function openRemix(remix) {
   S.selected = new Set();
   S.anchor = null;
   S.srcSel = null;
+  S.range = null;
   S.remixPos = 0;
   toRemixMode();
   player?.pause();
@@ -433,6 +457,7 @@ function updatePlayhead(t) {
 // ─── Loop ────────────────────────────────────────────────────
 
 function loopRange() {
+  if (S.range) return { start: S.rbars.times[S.range[0]], end: S.rbars.times[S.range[1]] };
   const items = S.lay.items.filter((it) => S.selected.has(it.clip.id));
   if (!items.length) return S.lay.total > 0 ? { start: 0, end: S.lay.total } : null;
   return { start: Math.min(...items.map((i) => i.at)), end: Math.max(...items.map((i) => i.at + i.len)) };
@@ -509,12 +534,14 @@ function renderArrangement() {
     for (let k = it.fromBar; k < it.toBar; k++) {
       const x = (it.at + S.starts[k] - it.srcStart) * pps;
       const major = n % step === 0;
-      if (major || avgBar * pps >= 6) ticks.push(`<div class="rx-tick${major ? " major" : ""}" style="left:${x.toFixed(1)}px"></div>`);
+      const snap = S.snap > 1 && (k - it.fromBar) % S.snap === 0;
+      if (major || snap || avgBar * pps >= 6) ticks.push(`<div class="rx-tick${major ? " major" : ""}${snap ? " snap" : ""}" style="left:${x.toFixed(1)}px"></div>`);
       if (major) ticks.push(`<div class="rx-tick-label" style="left:${x.toFixed(1)}px">${n + 1}</div>`);
       n++;
     }
   }
   el.ruler.innerHTML = ticks.join("");
+  renderRange();
 
   // Clips.
   const frag = document.createDocumentFragment();
@@ -567,9 +594,19 @@ function drawClipWave(canvas) {
   if (!cssW || !cssH) return;
   canvas.width = Math.round(cssW * dpr);
   canvas.height = Math.round(cssH * dpr);
-  if (!S.envs) return;
   const g = canvas.getContext("2d");
   g.scale(dpr, dpr);
+  // The bar lines inside the clip, stronger on the snap.
+  const barW = (it.len / Math.max(1, it.toBar - it.fromBar)) * S.pps;
+  if (barW >= 4) {
+    for (let k = it.fromBar + 1; k < it.toBar; k++) {
+      const x = Math.round((S.starts[k] - it.srcStart) * S.pps) - 0.5;
+      const strong = (k - it.fromBar) % (S.snap > 1 ? S.snap : 4) === 0;
+      g.fillStyle = strong ? "rgba(255,255,255,.16)" : "rgba(255,255,255,.06)";
+      g.fillRect(x, 0, 1, cssH);
+    }
+  }
+  if (!S.envs) return;
   const muted = new Set(it.clip.mute || []);
   for (const [name, m] of Object.entries(S.current.mix || {})) if (m.mute) muted.add(name);
   const envs = [...S.envs].filter(([name]) => !muted.has(name)).map(([, e]) => e);
@@ -714,10 +751,31 @@ function stemToggles(clips) {
 function renderInspector() {
   const ids = selectedIds();
   const box = el.inspector;
+  if (S.range) {
+    const [a, b] = S.range;
+    const secs = S.rbars.times[b] - S.rbars.times[a];
+    box.innerHTML = `
+      <div class="rx-panel-head"><h2>${srcBarsText(a, b)}</h2><span class="rx-hint">of the remix · ${barsLabel(b - a)} · ${fmtTime(secs)}</span></div>
+      <div class="rx-insp-body">
+        <div class="rx-muted-text">Drag the bars in the lane to move them (hold <kbd>Alt</kbd> to drop a copy), or make them a clip of their own.
+          <kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> changes where they end.</div>
+        <div class="rx-actions">
+          <button class="rx-btn" data-act="rsplit" type="button">Split out <span class="rx-kbd">S</span></button>
+          <button class="rx-btn" data-act="dup" type="button">Duplicate <span class="rx-kbd">Ctrl+D</span></button>
+          <button class="rx-btn" data-act="copy" type="button">Copy <span class="rx-kbd">Ctrl+C</span></button>
+          <button class="rx-btn" data-act="cut" type="button">Cut <span class="rx-kbd">Ctrl+X</span></button>
+          <button class="rx-btn" data-act="loop" type="button">Loop <span class="rx-kbd">L</span></button>
+          <button class="rx-btn rx-danger" data-act="del" type="button">Remove</button>
+          <button class="rx-btn" data-act="rclear" type="button">Clear <span class="rx-kbd">Esc</span></button>
+        </div>
+      </div>`;
+    return;
+  }
   if (!ids.length) {
     box.innerHTML = `
       <div class="rx-panel-head"><h2>Clip</h2></div>
       <div class="rx-empty-insp">
+        Drag along the ruler to pick bars on the snap, then split them out, duplicate them or drag them somewhere else.
         Select a clip to change it. Drag clips to reorder them, or hold <kbd>Alt</kbd> while dropping to copy.
         Drag a clip's edge to trim it. <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> copy, cut and paste,
         <kbd>Ctrl</kbd>+<kbd>D</kbd> duplicates, <kbd>S</kbd> splits at the playhead, <kbd>Shift</kbd>+<kbd>S</kbd> splits in half, <kbd>Delete</kbd> removes.
@@ -805,6 +863,10 @@ function wireInspector() {
     if (!act) return;
     if (act === "dup") duplicateSelection();
     else if (act === "del") deleteSelection();
+    else if (act === "rsplit") splitOutRange();
+    else if (act === "copy") copySelection();
+    else if (act === "cut") cutSelection();
+    else if (act === "rclear") setSelection([], null);
     else if (act === "split") splitAtPlayhead();
     else if (act === "half") splitInHalf();
     else if (act === "loop") { S.loopOn = true; toRemixMode(); applyLoop(); }
@@ -917,9 +979,152 @@ function wireMixer() {
 function setSelection(ids, anchor) {
   S.selected = new Set(ids);
   if (anchor !== undefined) S.anchor = anchor;
+  S.range = null;
+  renderRange();
   for (const d of el.lane.children) d.classList.toggle("selected", S.selected.has(d.dataset.id));
   renderInspector();
   applyLoop();
+}
+
+// ─── Bar selection: a run of the remix's bars, on the snap ───
+
+/** Select remix bars [a, b), in place of any clips. */
+function setRange(range) {
+  S.range = range;
+  S.selected = new Set();
+  for (const d of el.lane.children) d.classList.remove("selected");
+  renderRange();
+  renderInspector();
+  applyLoop();
+}
+
+function renderRange() {
+  const r = S.range;
+  if (!r) { el.range.classList.add("hidden"); return; }
+  const { times } = S.rbars;
+  const x0 = times[r[0]] * S.pps;
+  const x1 = times[r[1]] * S.pps;
+  el.range.classList.remove("hidden");
+  el.range.style.left = `${x0.toFixed(1)}px`;
+  el.range.style.width = `${Math.max(2, x1 - x0).toFixed(1)}px`;
+  el.rangeLabel.textContent = `${srcBarsText(r[0], r[1])} · ${barsLabel(r[1] - r[0])}`;
+}
+
+/** Whether remix time `t` falls inside the selected bars. */
+function inRange(t) {
+  if (!S.range) return false;
+  const { times } = S.rbars;
+  return t >= times[S.range[0]] && t < times[S.range[1]];
+}
+
+/** The arrangement with the selected bars cut out of their neighbours, and those clips' ids. */
+function rangeSplit() {
+  return splitRange(S.current.clips, S.starts, S.range[0], S.range[1]);
+}
+
+/** Make the selected bars clips of their own (S), and select them. */
+function splitOutRange() {
+  const [a, b] = S.range;
+  const out = rangeSplit();
+  if (out.clips !== S.current.clips) commit({ clips: out.clips }, { select: out.ids });
+  else setSelection(out.ids, out.ids[out.ids.length - 1]);
+  toast(`${srcBarsText(a, b)} split out: drag to move, Ctrl+D to duplicate`, { ms: 2200 });
+}
+
+/**
+ * Pick bars by dragging along the ruler (or Shift-dragging over the clips),
+ * snapped to the snap lines. A press that never moves runs `onClick` instead,
+ * or puts the playhead on the nearest snap line.
+ */
+function startRangeSelect(e, { onClick } = {}) {
+  const { times } = S.rbars;
+  if (times.length < 2) return;
+  const lines = arrSnapLines();
+  const tAt = (ev) => Math.max(0, Math.min(S.lay.total, laneX(ev.clientX) / S.pps));
+  const j0 = nearestLine(lines, times, tAt(e));
+  let moved = false;
+  let last = e;
+  let scrollRaf = 0;
+  const pick = (ev) => {
+    const t = tAt(ev);
+    const j1 = nearestLine(lines, times, t);
+    let a = Math.min(j0, j1);
+    let b = Math.max(j0, j1);
+    if (a === b) {
+      // At least one snap step, toward the pointer.
+      const i = lines.indexOf(a);
+      if (t >= times[a] && i + 1 < lines.length) b = lines[i + 1];
+      else if (i > 0) a = lines[i - 1];
+      else if (i + 1 < lines.length) b = lines[i + 1];
+    }
+    if (b > a && (S.range?.[0] !== a || S.range?.[1] !== b)) setRange([a, b]);
+  };
+  const autoscroll = () => {
+    const r = el.scroll.getBoundingClientRect();
+    const edge = 40;
+    if (last.clientX < r.left + edge) el.scroll.scrollLeft -= (r.left + edge - last.clientX) / 3;
+    else if (last.clientX > r.right - edge) el.scroll.scrollLeft += (last.clientX - (r.right - edge)) / 3;
+    pick(last);
+    scrollRaf = requestAnimationFrame(autoscroll);
+  };
+  const move = (ev) => {
+    last = ev;
+    if (!moved && Math.abs(ev.clientX - e.clientX) < DRAG_THRESHOLD) return;
+    if (!moved) { moved = true; scrollRaf = requestAnimationFrame(autoscroll); }
+    pick(ev);
+  };
+  const up = (ev) => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    cancelAnimationFrame(scrollRaf);
+    if (moved) return;
+    if (onClick) onClick(ev);
+    else seekRemix(times[j0]);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+/** Grow or shrink the selected bars by one snap step at their end (Shift+←/→). */
+function extendRange(dir) {
+  const lines = arrSnapLines();
+  const [a, b] = S.range;
+  const i = lines.indexOf(b);
+  const next = i < 0 ? b + dir : lines[i + dir];
+  if (next == null || next <= a) return;
+  setRange([a, next]);
+}
+
+/** Drag the selected bars to a new place in the arrangement: one undo step, split and move together. */
+function dragRange(ev) {
+  const before = S.history.current;
+  const range = S.range;
+  const out = rangeSplit();
+  S.selected = new Set(out.ids);
+  S.range = null;
+  preview({ clips: out.clips, grid: S.current.grid });
+  const revert = () => {
+    preview(before);
+    setRange(range);
+  };
+  beginDrop(ev, {
+    label: srcBarsText(range[0], range[1]),
+    sub: barsLabel(range[1] - range[0]),
+    color: clipById(out.ids[0])?.color,
+    lifted: out.ids,
+    canCopy: true,
+    onCancel: revert,
+    onDrop: (index, copy) => {
+      if (copy) {
+        const copies = cloneClips(out.ids.map(clipById));
+        commit({ clips: insertClips(S.current.clips, index, copies) }, { select: copies.map((c) => c.id) });
+        return;
+      }
+      const next = moveClips(S.current.clips, out.ids, index);
+      if (next.map((c) => c.id).join() === S.current.clips.map((c) => c.id).join()) revert();
+      else commit({ clips: next }, { select: out.ids });
+    },
+  });
 }
 
 function clickSelect(id, e) {
@@ -962,30 +1167,56 @@ function selectStep(dir, extend) {
 // ─── Edits ───────────────────────────────────────────────────
 
 function deleteSelection() {
+  if (S.range) {
+    const out = rangeSplit();
+    commit({ clips: removeClips(out.clips, out.ids) }, { select: [] });
+    return;
+  }
   const ids = selectedIds();
   if (!ids.length) return;
   commit({ clips: removeClips(S.current.clips, ids) }, { select: [] });
 }
 
 function duplicateSelection() {
+  if (S.range) {
+    const split = rangeSplit();
+    const out = duplicateClips(split.clips, split.ids);
+    commit({ clips: out.clips }, { select: out.ids });
+    return;
+  }
   const ids = selectedIds();
   if (!ids.length) { toast("Select a clip to duplicate"); return; }
   const out = duplicateClips(S.current.clips, ids);
   commit({ clips: out.clips }, { select: out.ids });
 }
 
+const copyOf = (c) => ({ ...c, mute: [...c.mute] });
+
 function copySelection() {
+  if (S.range) {
+    const out = rangeSplit();
+    S.clipboard = out.ids.map((id) => copyOf(out.clips.find((c) => c.id === id)));
+    toast(`Copied ${srcBarsText(S.range[0], S.range[1]).toLowerCase()}`, { ms: 1400 });
+    return true;
+  }
   const ids = selectedIds();
   if (!ids.length) return false;
-  S.clipboard = ids.map(clipById).map((c) => ({ ...c, mute: [...c.mute] }));
+  S.clipboard = ids.map(clipById).map(copyOf);
   toast(`Copied ${ids.length} clip${ids.length === 1 ? "" : "s"}`, { ms: 1400 });
   return true;
 }
 
 function cutSelection() {
+  if (S.range) {
+    const out = rangeSplit();
+    S.clipboard = out.ids.map((id) => copyOf(out.clips.find((c) => c.id === id)));
+    commit({ clips: removeClips(out.clips, out.ids) }, { select: [] });
+    toast("Cut: paste with Ctrl+V", { ms: 1800 });
+    return;
+  }
   const ids = selectedIds();
   if (!ids.length) return;
-  S.clipboard = ids.map(clipById).map((c) => ({ ...c, mute: [...c.mute] }));
+  S.clipboard = ids.map(clipById).map(copyOf);
   commit({ clips: removeClips(S.current.clips, ids) }, { select: [] });
   toast(`Cut ${ids.length} clip${ids.length === 1 ? "" : "s"}: paste with Ctrl+V`, { ms: 1800 });
 }
@@ -1003,6 +1234,12 @@ function pasteIndex() {
 function paste() {
   if (!S.clipboard.length) { toast("Nothing to paste: copy or cut a clip first"); return; }
   const copies = cloneClips(S.clipboard);
+  if (S.range) {
+    // After the selected bars: cut there first, so the paste lands on that bar line.
+    const out = splitRange(S.current.clips, S.starts, 0, S.range[1]);
+    commit({ clips: insertClips(out.clips, out.ids.length, copies) }, { select: copies.map((c) => c.id) });
+    return;
+  }
   commit({ clips: insertClips(S.current.clips, pasteIndex(), copies) }, { select: copies.map((c) => c.id) });
 }
 
@@ -1066,7 +1303,7 @@ function overArrangement(e) {
  * Follow the pointer with a ghost and a caret until it is released.
  * `onDrop(index, copy)` runs for a release over the arrangement.
  */
-function beginDrop(e, { label, sub, color, lifted = [], canCopy = false, onDrop }) {
+function beginDrop(e, { label, sub, color, lifted = [], canCopy = false, onDrop, onCancel }) {
   const lift = new Set(lifted);
   for (const d of el.lane.children) if (lift.has(d.dataset.id)) d.classList.add("lifted");
   el.ghost.innerHTML = `${esc(label)} <small>${esc(sub)}</small>`;
@@ -1111,6 +1348,7 @@ function beginDrop(e, { label, sub, color, lifted = [], canCopy = false, onDrop 
     for (const d of el.lane.querySelectorAll(".lifted")) d.classList.remove("lifted");
     S.drag = null;
     if (!cancelled && overArrangement(ev)) onDrop(dropIndex(ev.clientX).index, canCopy && ev.altKey);
+    else onCancel?.();
   };
   const up = (ev) => end(ev, false);
   const key = (ev) => {
@@ -1150,11 +1388,18 @@ function wireLane() {
     if (e.button !== 0) return;
     hideCtx();
     const clipDiv = e.target.closest(".rx-clip");
-    if (!clipDiv) {
-      if (!e.shiftKey && !e.ctrlKey && !e.metaKey) setSelection([], null);
+    if (e.target.closest(".rx-rename")) return;
+    // Shift+drag anywhere in the lane picks bars, as on the ruler.
+    if (e.shiftKey && !e.target.closest(".rx-handle")) {
+      e.preventDefault();
+      const id = clipDiv?.dataset.id;
+      startRangeSelect(e, { onClick: (ev) => (id ? clickSelect(id, ev) : null) });
       return;
     }
-    if (e.target.closest(".rx-rename")) return;
+    if (!clipDiv) {
+      if (!e.ctrlKey && !e.metaKey) setSelection([], null);
+      return;
+    }
     // Pressing a clip must still end an edit in the inspector, which would
     // otherwise be rebuilt under the field and lose what was typed.
     if (document.activeElement?.matches?.("input, select, textarea")) document.activeElement.blur();
@@ -1162,6 +1407,10 @@ function wireLane() {
     const id = clipDiv.dataset.id;
     const handle = e.target.closest(".rx-handle");
     if (handle) { startTrim(e, id, handle.dataset.edge); return; }
+    if (inRange(laneX(e.clientX) / S.pps)) {
+      pressOrDrag(e, { onClick: (ev) => clickSelect(id, ev), onDrag: dragRange });
+      return;
+    }
     pressOrDrag(e, {
       onClick: (ev) => clickSelect(id, ev),
       onDrag: (ev) => {
@@ -1201,16 +1450,17 @@ function wireLane() {
     if (!clipDiv) return;
     e.preventDefault();
     const id = clipDiv.dataset.id;
-    if (!S.selected.has(id)) setSelection([id], id);
-    showCtx(e, id, laneX(e.clientX) / S.pps);
+    const t = laneX(e.clientX) / S.pps;
+    if (!inRange(t) && !S.selected.has(id)) setSelection([id], id);
+    showCtx(e, id, t);
   });
 
+  // The ruler: click to put the playhead on the snap, drag to pick bars.
   el.ruler.addEventListener("pointerdown", (e) => {
-    const seek = (ev) => seekRemix(laneX(ev.clientX) / S.pps);
-    seek(e);
-    const up = () => { window.removeEventListener("pointermove", seek); window.removeEventListener("pointerup", up); };
-    window.addEventListener("pointermove", seek);
-    window.addEventListener("pointerup", up);
+    if (e.button !== 0) return;
+    e.preventDefault();
+    hideCtx();
+    startRangeSelect(e);
   });
 
   el.scroll.addEventListener("wheel", (e) => {
@@ -1238,14 +1488,8 @@ function startTrim(e, id, edge) {
   const move = (ev) => {
     const x = laneX(ev.clientX);
     const c = clipById(id);
-    let patch;
-    if (edge === "r") {
-      const t = srcStart + (x - leftPx) / S.pps;
-      patch = { to_bar: Math.max(c.from_bar + 1, Math.min(n, nearestBar(S.starts, t))) };
-    } else {
-      const t = srcEnd - (rightPx - x) / S.pps;
-      patch = { from_bar: Math.max(0, Math.min(c.to_bar - 1, nearestBar(S.starts, t))) };
-    }
+    const t = edge === "r" ? srcStart + (x - leftPx) / S.pps : srcEnd - (rightPx - x) / S.pps;
+    const patch = snapTrim(c, edge, nearestBar(S.starts, t), S.snap, n);
     const next = { ...c, ...patch };
     el.ghost.innerHTML = `${esc(srcBarsText(next.from_bar, next.to_bar))} <small>${barsLabel(next.to_bar - next.from_bar)}</small>`;
     el.ghost.style.left = `${ev.clientX + 24}px`;
@@ -1302,7 +1546,18 @@ function startRename(id) {
 function showCtx(e, id, remixT) {
   const n = selectedIds().length;
   const many = n > 1;
-  const items = [
+  const items = S.range ? [
+    ["play", "Play from here", ""],
+    ["rsplit", "Split out these bars", "S"],
+    "-",
+    ["dup", "Duplicate", "Ctrl+D"],
+    ["copy", "Copy", "Ctrl+C"],
+    ["cut", "Cut", "Ctrl+X"],
+    ["paste", "Paste after", "Ctrl+V", !S.clipboard.length],
+    "-",
+    ["loop", "Loop these bars", "L"],
+    ["del", "Remove", "Del"],
+  ] : [
     ["play", "Play from here", ""],
     ["split", "Split here", "S"],
     ["half", many ? `Split ${n} clips in half` : "Split in half", "Shift+S"],
@@ -1328,6 +1583,7 @@ function showCtx(e, id, remixT) {
     if (!act) return;
     hideCtx();
     if (act === "play") { seekRemix(remixT); if (!player.isPlaying()) togglePlay(); }
+    else if (act === "rsplit") splitOutRange();
     else if (act === "split") { if (!splitAt(id, remixT)) toast("Split at least a bar from the clip's edges"); }
     else if (act === "half") splitInHalf();
     else if (act === "dup") duplicateSelection();
@@ -1403,17 +1659,25 @@ function wireSource() {
     if (e.button !== 0 || e.target.closest(".rx-src-sel")) return;
     e.preventDefault();
     const t0 = srcTime(e.clientX);
-    const a0 = nearestBar(S.starts, t0);
-    const n = barCount(S.starts);
+    const lines = srcSnapLines();
+    const a0 = nearestLine(lines, S.starts, t0);
     let moved = false;
     const move = (ev) => {
       if (!moved && Math.abs(ev.clientX - e.clientX) < DRAG_THRESHOLD) return;
       moved = true;
-      const b0 = nearestBar(S.starts, srcTime(ev.clientX));
+      const t = srcTime(ev.clientX);
+      const b0 = nearestLine(lines, S.starts, t);
       let a = Math.min(a0, b0);
       let b = Math.max(a0, b0);
-      if (b === a) { if (b < n) b++; else a--; }
-      S.srcSel = [Math.max(0, a), Math.min(n, b)];
+      if (b === a) {
+        // At least one snap step, toward the pointer.
+        const i = lines.indexOf(a);
+        if (t >= S.starts[a] && i + 1 < lines.length) b = lines[i + 1];
+        else if (i > 0) a = lines[i - 1];
+        else if (i + 1 < lines.length) b = lines[i + 1];
+      }
+      if (b <= a) return;
+      S.srcSel = [a, b];
       renderSourceSel();
     };
     const up = () => {
@@ -1460,6 +1724,8 @@ function wireKeys() {
     else if (e.key === "Home") seekRemix(0);
     else if (e.key === "End") seekRemix(S.lay.total);
     else if (e.key === "Delete" || e.key === "Backspace") deleteSelection();
+    else if (S.range && !mod && k === "s" && !e.shiftKey) splitOutRange();
+    else if (S.range && e.shiftKey && !mod && (e.key === "ArrowLeft" || e.key === "ArrowRight")) extendRange(e.key === "ArrowLeft" ? -1 : 1);
     else if (mod && k === "z" && !e.shiftKey) undo();
     else if ((mod && k === "z" && e.shiftKey) || (mod && k === "y")) redo();
     else if (mod && k === "c") copySelection();
@@ -1557,6 +1823,14 @@ function wireTop() {
     const { beats_per_bar: bpb, downbeat } = S.current.grid;
     setGrid({ downbeat: (downbeat + d + bpb) % bpb });
   };
+  el.snap.innerHTML = SNAP_SIZES.map((v) => `<option value="${v}">${barsLabel(v)}</option>`).join("");
+  el.snap.value = String(S.snap);
+  el.snap.addEventListener("change", () => {
+    S.snap = Number(el.snap.value) || 1;
+    try { localStorage.setItem(SNAP_KEY, String(S.snap)); } catch { /* private mode */ }
+    el.snap.blur(); // give the keys back to the editor
+    if (S.current) renderArrangement();
+  });
   el.downPrev.addEventListener("click", () => shift(-1));
   el.downNext.addEventListener("click", () => shift(1));
   el.zoomIn.addEventListener("click", () => zoom(1.4));
@@ -1618,6 +1892,10 @@ async function init() {
   document.title = `Remix · ${S.song.title || "StemDeck"}`;
   el.bpm.textContent = bpmText();
 
+  try {
+    const snap = Number(localStorage.getItem(SNAP_KEY));
+    if (SNAP_SIZES.includes(snap)) S.snap = snap;
+  } catch { /* private mode */ }
   player = createRemixPlayer({ onTime, onEnded });
   wireTop();
   wireLane();
