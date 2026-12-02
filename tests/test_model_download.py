@@ -264,6 +264,7 @@ class _Recording(_Server):
 
     def __init__(self, respond):
         self.paths: list[str] = []
+        self.ranges: list[str | None] = []
         super().__init__(respond)
 
     def _handle(self, conn: socket.socket, n: int) -> None:
@@ -274,7 +275,28 @@ class _Recording(_Server):
                 return
             request += chunk
         self.paths.append(request.split(b" ", 2)[1].decode())
+        head = request.decode("latin-1").lower().split("\r\n")
+        self.ranges.append(
+            next((h.split(":", 1)[1].strip() for h in head if h.startswith("range:")), None)
+        )
         self._respond(conn, n)
+
+
+def _ranged(server: _Recording, n: int, cut: int | None = None) -> bytes:
+    """The answer to connection `n`'s request: the part its Range asked for
+    (206) or the whole BODY (200), cut after `cut` bytes of body if given."""
+    asked = server.ranges[n - 1]
+    start = int(asked.removeprefix("bytes=").rstrip("-")) if asked else 0
+    body = BODY[start:]
+    if asked:
+        head = (
+            f"HTTP/1.1 206 Partial Content\r\nContent-Length: {len(body)}\r\n"
+            f"Content-Range: bytes {start}-{len(BODY) - 1}/{len(BODY)}\r\n"
+            "Connection: close\r\n\r\n"
+        )
+    else:
+        head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    return head.encode() + (body if cut is None else body[:cut])
 
 
 @pytest.fixture()
@@ -422,6 +444,93 @@ def test_a_cut_off_mirror_body_is_tried_again_on_the_mirror(hosts, _pauses):
     assert origin.connections == 0
     assert _pauses == [2]
     assert _leftovers(dst) == []
+
+
+def test_a_mirror_download_cut_on_every_try_resumes_until_it_is_whole(hosts, _pauses):
+    """A network that cuts every long download after a stretch of it: each
+    try asks for the rest only, so the file still finishes."""
+    third = len(BODY) // 3 + 1
+
+    def respond(conn, n):
+        conn.sendall(_ranged(mirror, n, cut=third))
+        conn.close()
+
+    mirror, origin, url, dst = hosts(respond)
+
+    with bounded_downloads(5, 3):
+        torch.hub.download_url_to_file(url, str(dst), PREFIX, progress=False)
+
+    assert dst.read_bytes() == BODY
+    assert mirror.ranges == [None, f"bytes={third}-", f"bytes={2 * third}-"]
+    assert origin.connections == 0
+    assert _leftovers(dst) == []
+
+
+def test_the_original_host_carries_on_from_the_mirrors_bytes(hosts, monkeypatch):
+    half = len(BODY) // 2
+
+    def mirror_respond(conn, n):
+        conn.sendall(_response(BODY)[:-half])
+        conn.close()
+
+    origin = None
+
+    def origin_respond(conn, n):
+        conn.sendall(_ranged(origin, n))
+
+    # The original host has to see the Range, so it records its requests too.
+    origin = _Recording(origin_respond)
+    try:
+        mirror, _, url, dst = hosts(mirror_respond)
+        url = f"http://127.0.0.1:{origin.port}/{MIRROR_PATH}"
+        monkeypatch.setattr(model_download, "MIRRORED_FILES", {url: GOOD})
+
+        with bounded_downloads(5, 1):
+            torch.hub.download_url_to_file(url, str(dst), PREFIX, progress=False)
+
+        assert dst.read_bytes() == BODY
+        assert origin.ranges == [f"bytes={len(BODY) - half}-"]
+        assert _leftovers(dst) == []
+    finally:
+        origin.close()
+
+
+def test_with_the_mirror_off_a_cut_original_download_still_resumes(hosts, monkeypatch):
+    def origin_respond(conn, n):
+        conn.sendall(_ranged(origin, n, cut=len(BODY) // 2 + 1))
+        conn.close()
+
+    origin = _Recording(origin_respond)
+    try:
+        mirror, _, url, dst = hosts(lambda conn, n: conn.sendall(_response(BODY)))
+        url = f"http://127.0.0.1:{origin.port}/{MIRROR_PATH}"
+        monkeypatch.setattr(model_download, "MIRRORED_FILES", {url: GOOD})
+        monkeypatch.setattr(model_download, "MODEL_MIRROR", None)
+
+        with bounded_downloads(5, 3):
+            torch.hub.download_url_to_file(url, str(dst), PREFIX, progress=False)
+
+        assert dst.read_bytes() == BODY
+        assert mirror.connections == 0
+        assert origin.ranges == [None, f"bytes={len(BODY) // 2 + 1}-"]
+        assert _leftovers(dst) == []
+    finally:
+        origin.close()
+
+
+def test_a_wrong_file_from_both_hosts_is_a_checksum_failure_and_leaves_nothing(hosts):
+    mirror, origin, url, dst = hosts(
+        lambda conn, n: conn.sendall(_response(WRONG)),
+        lambda conn, n: conn.sendall(_response(WRONG)),
+    )
+
+    with pytest.raises(ModelDownloadError) as exc_info, bounded_downloads(5, 2):
+        torch.hub.download_url_to_file(url, str(dst), PREFIX, progress=False)
+
+    assert str(exc_info.value).startswith(f"model download failed: {url};")
+    assert str(exc_info.value).endswith("(file did not match its checksum)")
+    assert origin.connections == 2
+    assert list(dst.parent.iterdir()) == []
 
 
 def test_a_mirror_redirect_is_not_followed(hosts, serve, capsys):

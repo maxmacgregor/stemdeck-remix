@@ -17,9 +17,16 @@ A file named in MIRRORED_FILES is fetched from the model mirror first
 timeout and tries. It is written beside its destination under a temporary
 name and moved into place only once its size and full SHA-256 match the
 table, so a wrong file never lands in the checkpoints folder. On any failure
-there, one line on stderr says so and the original address is used exactly as
-before. Meta's host served an expired certificate on 2026-11-12, which is what
-made every first Split fail. A file not in the table is never mirrored.
+there, one line on stderr says so and the original address is used, fetched
+and checked the same way. Meta's host served an expired certificate on
+2026-11-12, which is what made every first Split fail. A file not in the
+table is never mirrored, and torch.hub downloads it as it always did.
+
+A tabled file is fetched and checked this way from the original host too,
+with the mirror off. Its bytes are kept between tries, on either host, and the next
+try asks for the rest only. Some networks cut a long TLS download after a
+stretch of it, without a close: http.client hands back a short body without
+an error, so starting over failed at the same point on every try.
 """
 
 from __future__ import annotations
@@ -175,66 +182,104 @@ class _RefuseRedirect(HTTPRedirectHandler):
         return None
 
 
-def _mirror_url(url: str, dst: str, hash_prefix: str | None) -> tuple[str, MirroredFile] | None:
-    """The mirror's address for `url` and what the file must be, or None when
-    the mirror is off or `url` is not in the table. Built from the table
-    alone; `dst` must be the table's own file name, as torch.hub names it."""
+def _tabled(url: str, dst: str, hash_prefix: str | None) -> MirroredFile | None:
+    """What the file at `url` must be, or None when it is not in the table.
+    `dst` must be the table's own file name, as torch.hub names it."""
     entry = MIRRORED_FILES.get(url)
-    if MODEL_MIRROR is None or entry is None:
-        return None
-    if os.path.basename(dst) != entry.name:
+    if entry is None or os.path.basename(dst) != entry.name:
         return None
     if hash_prefix is not None and not entry.sha256.startswith(hash_prefix):
         return None
-    return f"{MODEL_MIRROR}/{entry.path}", entry
+    return entry
 
 
-def _fetch_verified(url: str, dst: str, entry: MirroredFile, progress: bool) -> None:
+def _mirror_url(entry: MirroredFile) -> str | None:
+    """The mirror's address for a tabled file, built from the table alone, or
+    None when the mirror is off."""
+    return None if MODEL_MIRROR is None else f"{MODEL_MIRROR}/{entry.path}"
+
+
+def _fetch_verified(
+    url: str, dst: str, entry: MirroredFile, progress: bool, tmp: str, *, redirects: bool
+) -> None:
     """Download `url` to `dst` only if it is exactly `entry`. A short body is a
     cut connection (tried again); a wrong length or hash is MirrorFileMismatch.
-    Nothing is left behind but `dst` itself, and that only when it matched."""
+
+    The bytes received so far stay in `tmp` between tries, and the next try
+    asks for the rest only (a Range request). A connection that some network
+    cuts after a fixed stretch of the file then still finishes in a few tries,
+    where starting over each time would be cut at the same place every time.
+    A host that ignores the Range and sends the whole file again
+    starts the file over. The caller removes `tmp` once it gives up; nothing
+    lands in `dst` until the whole file has matched the table."""
+    try:
+        _fetch_part(url, dst, entry, progress, tmp, redirects=redirects)
+    except MirrorFileMismatch:
+        # The bytes kept may be that wrong file's: never resume from them.
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def _fetch_part(
+    url: str, dst: str, entry: MirroredFile, progress: bool, tmp: str, *, redirects: bool
+) -> None:
     from torch.hub import tqdm  # torch.hub's own bar, or its stand-in without tqdm
 
-    request = Request(url, headers={"User-Agent": "StemDeck"})
-    with build_opener(_RefuseRedirect).open(request) as response:
-        if response.status != 200:
+    have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    if have >= entry.size:
+        os.remove(tmp)
+        have = 0
+    headers = {"User-Agent": "StemDeck"}
+    if have:
+        headers["Range"] = f"bytes={have}-"
+    opener = build_opener() if redirects else build_opener(_RefuseRedirect)
+    with opener.open(Request(url, headers=headers)) as response:
+        rest = f"bytes {have}-{entry.size - 1}/{entry.size}"
+        if have and response.status == 206:
+            if response.headers.get("Content-Range", "").strip() != rest:
+                # Not the part asked for: the next try starts the file over.
+                os.remove(tmp)
+                raise HTTPError(url, 206, "another part of the file", response.headers, None)
+            expected = entry.size - have
+        elif response.status == 200:
+            have = 0
+            expected = entry.size
+        else:
             raise HTTPError(url, response.status, "not the whole file", response.headers, None)
         length = response.headers.get("Content-Length")
-        if length is not None and length.strip() != str(entry.size):
-            raise MirrorFileMismatch(f"length {length.strip()}, expected {entry.size}")
-        folder = os.path.dirname(os.path.abspath(dst))
-        tmp = os.path.join(folder, f"{entry.name}.{uuid.uuid4().hex}.partial")
-        try:
-            sha256 = hashlib.sha256()
-            received = 0
-            with (
-                open(tmp, "xb") as out,
-                tqdm(
-                    total=entry.size,
-                    disable=not progress,
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                ) as bar,
-            ):
-                while True:
-                    chunk = response.read(_CHUNK)
-                    if not chunk:
-                        break
-                    received += len(chunk)
-                    if received > entry.size:
-                        raise MirrorFileMismatch(f"more than {entry.size} bytes")
-                    out.write(chunk)
-                    sha256.update(chunk)
-                    bar.update(len(chunk))
-            if received < entry.size:
-                raise http.client.IncompleteRead(b"", entry.size - received)
-            if sha256.hexdigest() != entry.sha256:
-                raise MirrorFileMismatch("SHA-256 does not match")
-            os.replace(tmp, dst)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+        if length is not None and length.strip() != str(expected):
+            raise MirrorFileMismatch(f"length {length.strip()}, expected {expected}")
+        received = have
+        with (
+            open(tmp, "ab" if have else "wb") as out,
+            tqdm(
+                total=entry.size,
+                disable=not progress,
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+            ) as bar,
+        ):
+            bar.update(have)
+            while True:
+                chunk = response.read(_CHUNK)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > entry.size:
+                    raise MirrorFileMismatch(f"more than {entry.size} bytes")
+                out.write(chunk)
+                bar.update(len(chunk))
+    if received < entry.size:
+        raise http.client.IncompleteRead(b"", entry.size - received)
+    sha256 = hashlib.sha256()
+    with open(tmp, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            sha256.update(chunk)
+    if sha256.hexdigest() != entry.sha256:
+        raise MirrorFileMismatch("SHA-256 does not match")
+    os.replace(tmp, dst)
 
 
 @contextmanager
@@ -248,18 +293,42 @@ def bounded_downloads(read_timeout: int, attempts: int) -> Iterator[None]:
 
     def bounded(url: str, dst: str, hash_prefix: str | None = None, progress: bool = True) -> None:
         folder = os.path.dirname(os.path.abspath(dst))
-        mirrored = _mirror_url(url, dst, hash_prefix)
-        if mirrored is not None:
-            mirror_url, entry = mirrored
+        entry = _tabled(url, dst, hash_prefix)
+        if entry is None:
+            fetch_with_retry(
+                lambda: download(url, dst, hash_prefix, progress),
+                url=url,
+                folder=folder,
+                attempts=attempts,
+                read_timeout=read_timeout,
+            )
+            return
+        mirror_url = _mirror_url(entry)
+        # One partial file for both hosts: they serve the same bytes, so the
+        # original host carries on where the mirror was cut off.
+        tmp = os.path.join(folder, f"{entry.name}.{uuid.uuid4().hex}.partial")
+
+        def from_origin() -> None:
             try:
-                fetch_with_retry(
-                    lambda: _fetch_verified(mirror_url, dst, entry, progress),
-                    url=mirror_url,
-                    folder=folder,
-                    attempts=attempts,
-                    read_timeout=read_timeout,
-                )
-                return
+                _fetch_verified(url, dst, entry, progress, tmp, redirects=True)
+            except MirrorFileMismatch as exc:
+                # torch.hub's own words, so it is retried and reported as its
+                # checksum failure was before this file was fetched here.
+                raise RuntimeError(f"{_HASH_MISMATCH}: {exc}") from exc
+
+        try:
+            try:
+                if mirror_url is not None:
+                    fetch_with_retry(
+                        lambda: _fetch_verified(
+                            mirror_url, dst, entry, progress, tmp, redirects=False
+                        ),
+                        url=mirror_url,
+                        folder=folder,
+                        attempts=attempts,
+                        read_timeout=read_timeout,
+                    )
+                    return
             except (ModelDownloadError, MirrorFileMismatch) as exc:
                 if isinstance(exc, ModelDownloadError) and exc.__cause__ is not None:
                     reason = _reason(exc.__cause__, read_timeout)
@@ -275,13 +344,16 @@ def bounded_downloads(read_timeout: int, attempts: int) -> Iterator[None]:
                     f'Downloading: "{url}" to {dst}\n'
                 )
                 sys.stderr.flush()
-        fetch_with_retry(
-            lambda: download(url, dst, hash_prefix, progress),
-            url=url,
-            folder=folder,
-            attempts=attempts,
-            read_timeout=read_timeout,
-        )
+            fetch_with_retry(
+                from_origin,
+                url=url,
+                folder=folder,
+                attempts=attempts,
+                read_timeout=read_timeout,
+            )
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     previous = socket.getdefaulttimeout()
     socket.setdefaulttimeout(read_timeout)
