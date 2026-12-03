@@ -73,6 +73,10 @@
           <button class="rx-icon-btn rx-sm" id="rxDownNext" type="button" title="Move the bar lines a beat later" aria-label="Downbeat later">›</button>
           <span class="rx-bpm" id="rxBpm"></span>
         </div>
+        <div class="rx-grid" title="What the ruler, clip edges and picked bars snap to, counted from the start of each clip or section">
+          <label for="rxSnap">Snap</label>
+          <select id="rxSnap" class="rx-select rx-select-sm"></select>
+        </div>
         <span class="rx-spacer"></span>
         <div class="rx-zoom">
           <button class="rx-icon-btn rx-sm" id="rxZoomOut" type="button" title="Zoom out (−)" aria-label="Zoom out">−</button>
@@ -112,6 +116,7 @@
             <div class="rx-ruler" id="rxRuler"></div>
             <div class="rx-loop-band hidden" id="rxLoopBand"></div>
             <div class="rx-lane" id="rxLane"></div>
+            <div class="rx-range hidden" id="rxRange"><span id="rxRangeLabel"></span></div>
             <div class="rx-caret hidden" id="rxCaret"></div>
             <div class="rx-playhead" id="rxPlayhead"></div>
           </div>
@@ -144,8 +149,13 @@
           <dt>Space</dt><dd>Play / pause</dd>
           <dt>Home</dt><dd>Back to the start</dd>
           <dt>Click / Shift / Ctrl+click</dt><dd>Select a clip / a run of clips / one more clip</dd>
+          <dt>Drag along the ruler</dt><dd>Pick bars on the snap (or Shift+drag over the clips)</dd>
+          <dt>Click the ruler</dt><dd>Put the playhead on the nearest snap line</dd>
+          <dt>S with bars picked</dt><dd>Split them out into clips of their own</dd>
+          <dt>Drag picked bars</dt><dd>Move them (hold Alt to drop a copy)</dd>
+          <dt>Shift+← / Shift+→</dt><dd>Move the end of the picked bars one snap step</dd>
           <dt>Drag a clip</dt><dd>Move it (hold Alt to drop a copy)</dd>
-          <dt>Drag a clip's edge</dt><dd>Trim or extend it, bar by bar</dd>
+          <dt>Drag a clip's edge</dt><dd>Trim or extend it, a snap step at a time</dd>
           <dt>Ctrl+C / Ctrl+X / Ctrl+V</dt><dd>Copy / cut / paste after the selection</dd>
           <dt>Ctrl+D</dt><dd>Duplicate the selection</dd>
           <dt>S</dt><dd>Split the clip under the playhead</dd>

@@ -182,6 +182,10 @@ script.
 
 - Done: bar lines on both timelines, every clip edge snaps to them, and beats per bar and
   the downbeat are set in the Arrange screen's toolbar.
+- Done: a snap size (1, 2, 4, 8 or 16 bars, counted from each clip's or section's start)
+  for the ruler, clip trims and bars picked on the original. Dragging along the remix's
+  ruler picks a run of bars on the snap, which can be split out, duplicated, copied, cut,
+  removed, looped or dragged to a new place in one step.
 - Not yet: snapping the studio's own section edges to bars.
 - Possibly a section suggestion built from per-stem energy changes, which found the real
   structure of the test song better than the detector did.

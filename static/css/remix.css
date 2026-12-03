@@ -147,10 +147,20 @@ button { font: inherit; color: inherit; }
 .rx-arr-inner { position: relative; height: 100%; min-width: 100%; }
 .rx-ruler {
   position: relative; height: 24px; border-bottom: 1px solid var(--border);
-  cursor: pointer; user-select: none;
+  cursor: text; user-select: none; touch-action: none;
 }
 .rx-tick { position: absolute; bottom: 0; width: 1px; height: 5px; background: var(--border-strong); }
 .rx-tick.major { height: 10px; background: var(--muted-2); }
+.rx-tick.snap { height: 14px; background: var(--accent); opacity: .55; }
+.rx-range {
+  position: absolute; top: 0; bottom: 0; z-index: 4; pointer-events: none;
+  background: rgba(244,183,64,.14); border-left: 2px solid var(--accent); border-right: 2px solid var(--accent);
+}
+.rx-range span {
+  position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 4px;
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+  background: var(--accent); color: #1a1205;
+}
 .rx-tick-label { position: absolute; top: 3px; font-family: var(--font-mono); font-size: 10px; color: var(--muted); transform: translateX(3px); pointer-events: none; }
 .rx-loop-band {
   position: absolute; top: 0; height: 24px;
