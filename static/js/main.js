@@ -5,10 +5,11 @@ import {
   setLoopStart, setLoopEnd, selectedStems, saveSelectedStems, stemSelectionReady,
   currentJobId, vocalSplitModeReady, setVocalSplitMode,
   setAutoSectionsResetFn, onLoopChange, setTransposeExportAvailable,
+  exportLockEl, exportLockBpmEl, exportLockNoteEl, exportCountInEl, exportCountInWrap,
 } from "./state.js";
 import { STEM_NAMES, syncStemNamesFromAPI } from "./constants.js";
 import { refreshStemChoiceVisuals } from "./stemChoice.js";
-import { renderEmptyShell, buildStripStems, downloadCurrentMix, downloadCurrentVideo, downloadAllStemsZip, openStemsInReaper, downloadRegionMix, regionDragPayload, stemRegionDragPayload, prewarmRegionMix, mixTransposeBlocked } from "./player.js";
+import { renderEmptyShell, buildStripStems, downloadCurrentMix, downloadCurrentVideo, downloadAllStemsZip, openStemsInReaper, downloadRegionMix, regionDragPayload, stemRegionDragPayload, prewarmRegionMix, mixTransposeBlocked, exportLockBpm, exportLockProblem, syncExportLockDefault } from "./player.js";
 import { transposeExportFromHealth } from "./transposeExport.js";
 import { wireJobForm, showError } from "./job.js";
 import { initSearch } from "./search.js";
@@ -641,7 +642,9 @@ function wireFooterControls() {
     closeAllChipPanels();
     // A previous (video) job may have left MP4 selected; revert if unavailable now.
     if (format === "mp4" && !videoAvailable()) setFormat("wav");
+    syncExportLockDefault();
     applyTransposeGate();
+    applyLockState();
     refreshOpenReaperRow();
     exportPanel?.classList.remove("hidden");
     exportBtn?.setAttribute("aria-expanded", "true");
@@ -682,6 +685,64 @@ function wireFooterControls() {
       mixDescEl.textContent = video ? t("export.mixDescVideo") : t("export.mixDesc");
     }
     if (!video) updateLoopRegionVisual(); // restores the region item's disabled state
+    applyLockState();
+  }
+
+  // Lock to steady tempo. A locked export is the whole song from a bar line,
+  // so the region row and the count-in are held off while it is on, and the
+  // note under the row says what the lock will do -- or why it cannot.
+  function applyLockState() {
+    const on = exportLockBpm() !== null && format !== "mp4";
+    if (exportCountInEl) {
+      const held = on || exportCountInEl.dataset.lockHeld === "1";
+      if (on) {
+        exportCountInEl.dataset.lockHeld = "1";
+        exportCountInEl.disabled = true;
+        exportCountInWrap?.classList.add("disabled");
+        exportCountInWrap?.setAttribute("title", t("export.lockWholeSong"));
+      } else if (held) {
+        delete exportCountInEl.dataset.lockHeld;
+        // Back to what the grid allows: the lock box shares its availability.
+        const gridOk = !!exportLockEl && !exportLockEl.disabled;
+        exportCountInEl.disabled = !gridOk;
+        exportCountInWrap?.classList.toggle("disabled", !gridOk);
+        exportCountInWrap?.setAttribute("title", t("export.addCountInTitle"));
+      }
+    }
+    if (on && itemRegion) {
+      itemRegion.setAttribute("aria-disabled", "true");
+      itemRegion.title = t("export.lockWholeSong");
+    } else if (itemRegion?.title === t("export.lockWholeSong")) {
+      itemRegion.removeAttribute("title");
+    }
+    if (exportLockNoteEl) {
+      const problem = on ? exportLockProblem() : null;
+      exportLockNoteEl.classList.toggle("hidden", !on);
+      exportLockNoteEl.classList.toggle("problem", !!problem);
+      if (on) {
+        exportLockNoteEl.textContent = problem
+          ?? t("export.lockNote", { bpm: String(exportLockBpm()) });
+      }
+    }
+  }
+  exportLockEl?.addEventListener("change", () => {
+    if (!exportLockEl.checked) updateLoopRegionVisual();
+    applyLockState();
+  });
+  exportLockBpmEl?.addEventListener("input", () => {
+    exportLockBpmEl.dataset.auto = "0";
+    applyLockState();
+  });
+  onLanguageChange(applyLockState);
+
+  /** Show why a locked export cannot run, and say whether it was held. */
+  function lockHeld() {
+    if (format === "mp4") return false;
+    const problem = exportLockProblem();
+    if (!problem) return false;
+    showError(problem, null, { retry: false });
+    applyLockState();
+    return true;
   }
   // mixDescEl's text depends on `format`, not just the current language, so a
   // language switch needs to re-derive it rather than rely solely on the
@@ -856,6 +917,7 @@ function wireFooterControls() {
     e.stopPropagation();
     applyTransposeGate();
     if (transposeBlocked) return;
+    if (lockHeld()) return;
     runExport(
       (onStart) => (format === "mp4" ? downloadCurrentVideo(onStart) : downloadCurrentMix(format, onStart)),
       t("export.allMuted"),
@@ -874,6 +936,7 @@ function wireFooterControls() {
   itemStems?.addEventListener("click", (e) => {
     e.stopPropagation();
     if (itemStems.getAttribute("aria-disabled") === "true") return;
+    if (lockHeld()) return;
     runExport((onStart) => downloadAllStemsZip(format, onStart), t("export.noStems"));
   });
 
@@ -881,6 +944,7 @@ function wireFooterControls() {
   itemReaper?.addEventListener("click", (e) => {
     e.stopPropagation();
     if (itemReaper.getAttribute("aria-disabled") === "true") return;
+    if (lockHeld()) return;
     runExport((onStart) => downloadAllStemsZip(format, onStart, { reaper: true }), t("export.noStems"));
   });
 
@@ -889,6 +953,7 @@ function wireFooterControls() {
   itemOpenReaper?.addEventListener("click", (e) => {
     e.stopPropagation();
     if (itemOpenReaper.getAttribute("aria-disabled") === "true") return;
+    if (lockHeld()) return;
     runExport((onStart) => openStemsInReaper(format, onStart), t("export.noStems"));
   });
 
@@ -901,6 +966,8 @@ function wireFooterControls() {
     }
   });
   exportPanel?.addEventListener("keydown", (e) => {
+    // The lock tempo box: its arrows step the tempo, not the menu.
+    if (e.target === exportLockBpmEl && e.key !== "Escape") return;
     const focusable = actionItems().filter((it) => it && it.getAttribute("aria-disabled") !== "true");
     const idx = focusable.indexOf(document.activeElement);
     if (e.key === "Escape") { closePanel(); exportBtn?.focus(); }

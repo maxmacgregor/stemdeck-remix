@@ -69,6 +69,10 @@ export const metroGroupEl = $("t-metro-group");
 export const metroEditBtn = $("t-metro-edit");
 export const exportClickEl = $("t-export-click");
 export const exportClickWrap = $("t-export-click-wrap");
+export const exportLockEl = $("t-export-lock");
+export const exportLockBpmEl = $("t-export-lock-bpm");
+export const exportLockWrap = $("t-export-lock-wrap");
+export const exportLockNoteEl = $("t-export-lock-note");
 export const exportCountInEl = $("t-export-count-in");
 export const exportCountInWrap = $("t-export-count-in-wrap");
 export const bgToolbar = $("beatgrid-toolbar");
@@ -80,6 +84,10 @@ export const bgRippleEl = $("bg-ripple");
 export const bgSnapEl = $("bg-snap");
 export const bgBarLenEl = $("bg-barlen");
 export const bgHintEl = $("bg-hint");
+export const bgTempoEl = $("bg-tempo");
+export const bgHalveBtn = $("bg-halve");
+export const bgDoubleBtn = $("bg-double");
+export const bgSuspectBtn = $("bg-suspect");
 export const stemListEl = document.querySelector(".stem-list");
 
 // ─── Mutable state ───

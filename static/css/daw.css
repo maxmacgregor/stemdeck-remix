@@ -3267,7 +3267,14 @@ input, textarea { font-family: inherit; }
   font-family: inherit; font-size: 11px; font-weight: 600; text-align: center;
 }
 .bg-spacer { flex: 1; min-width: 8px; }
-.bg-hint { font-size: 10.5px; color: var(--muted); flex-basis: 100%; }
+/* The hint line also carries the grid's tempo tools, on the right, sized to
+   the hint so the line (and the toolbar) keeps its height. */
+.bg-foot { flex-basis: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.bg-hint {
+  font-size: 10.5px; color: var(--muted); flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.bg-foot .bg-btn { font-size: 10.5px; line-height: 12px; padding: 0 6px; }
 
 /* Click track options: inline in the Click track cluster, always visible once
    a track has a beat grid (#269 follow-up -- no popover, no click to reveal
@@ -3831,7 +3838,43 @@ input, textarea { font-family: inherit; }
 #t-export-panel.fmt-mp4 #t-export-stems,
 #t-export-panel.fmt-mp4 #t-export-reaper,
 #t-export-panel.fmt-mp4 #t-export-open-reaper,
+#t-export-panel.fmt-mp4 #t-export-lock-wrap,
+#t-export-panel.fmt-mp4 #t-export-lock-note,
 #t-export-panel.fmt-mp4 #t-export-region { display: none; }
+
+/* Lock to steady tempo (gridLock.js): a checkbox and the tempo to lock to on
+   one row. The tempo box stays editable while unticked, so the number can be
+   set before committing to it. */
+.export-lock-opt { cursor: default; }
+.export-lock-check {
+  display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; cursor: pointer;
+}
+.export-lock-check input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; }
+.export-lock-bpm {
+  /* Room for "127.75" beside the native spin button. */
+  width: 68px; padding: 2px 4px;
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: 4px; color: var(--fg);
+  font-family: inherit; font-size: 11px; font-weight: 600; text-align: right;
+}
+.export-lock-opt.disabled .export-lock-bpm { pointer-events: none; }
+.export-lock-unit { font-size: 10.5px; color: var(--muted); }
+.export-lock-note {
+  margin: 0 4px 4px; padding: 4px 6px;
+  font-size: 11px; line-height: 1.4; color: var(--muted);
+}
+.export-lock-note.problem { color: var(--danger); }
+.export-lock-note.hidden { display: none; }
+
+/* Grid editor: tempo readout, half/double, and the suspect-beat jump. */
+.bg-tempo-group { display: flex; align-items: center; gap: 3px; }
+.bg-tempo {
+  min-width: 7.5ch; font-size: 11px; font-weight: 600; color: var(--fg-2);
+  font-variant-numeric: tabular-nums; text-align: right; margin-right: 2px;
+}
+.bg-btn.bg-suspect { border-color: rgba(229,87,78,0.55); color: #e5574e; }
+.bg-btn.bg-suspect:hover:not(:disabled) { background: rgba(229,87,78,0.12); color: #e5574e; }
+.bg-btn.hidden { display: none; }
 
 /* ── About dialog ── */
 .about-backdrop {

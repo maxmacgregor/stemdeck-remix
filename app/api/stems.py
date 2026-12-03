@@ -12,7 +12,7 @@ import tempfile
 import threading
 import uuid
 import zipfile
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -65,6 +65,7 @@ from app.pipeline.fx_filters import (
     slot_filter,
     slot_section_count,
 )
+from app.pipeline.grid_lock import LockError, LockPlan, plan_lock, read_guide, warp_file
 from app.pipeline.mastering import (
     MASTER_PARAM_MAX_CHARS,
     Loudness,
@@ -251,6 +252,7 @@ def _mixdown_cache_key(
     master_fragment: str = "",
     lanes_fragment: str = "",
     prints_fragment: str = "",
+    lock_fragment: str = "",
 ) -> str:
     """Every render input is in the key, so a different mixer state, region,
     or a Settings change (export sample rate) misses cleanly -- never a stale
@@ -294,6 +296,8 @@ def _mixdown_cache_key(
         parts.append(lanes_fragment)
     if prints_fragment:
         parts.append(prints_fragment)
+    if lock_fragment:
+        parts.append(lock_fragment)
     raw = "|".join(parts)
     # Cache key, not a security context -- usedforsecurity=False documents
     # that for both readers and static analysis (bandit flags bare sha1()).
@@ -605,6 +609,71 @@ def _read_beat_grid(job_id: str) -> dict | None:
             # why their grid edits disappeared.
             logger.warning("ignoring unreadable beat edits for %s", job_id)
     return grid
+
+
+# Grid lock (app/pipeline/grid_lock.py): exports conformed to a steady tempo.
+# A plan costs a read of every stem plus a WSOLA search (a few seconds on a
+# long song), and one export often follows another for the same song and
+# tempo -- the stems zip, then the mix, then the REAPER project -- so the last
+# few plans are kept. Keyed on the grid itself, so an edit misses.
+_LOCK_PLANS: OrderedDict[str, LockPlan] = OrderedDict()
+_LOCK_PLANS_GUARD = threading.Lock()
+_LOCK_PLANS_KEEP = 4
+LOCK_BPM_MIN = 40.0
+LOCK_BPM_MAX = 300.0
+
+
+def _lock_grid_hash(grid: dict) -> str:
+    raw = json.dumps([grid.get("beats") or [], grid.get("bars") or []], separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+
+
+def _lock_fragment(grid: dict, bpm: float) -> str:
+    """The lock's part of a render cache key: the tempo and the grid it maps."""
+    return f"lock:{bpm:.6f}:{_lock_grid_hash(grid)}"
+
+
+def _lock_plan(job_id: str, grid: dict, bpm: float) -> LockPlan:
+    """Blocking: the plan that locks this song to `bpm`, from cache when the
+    same grid was locked to the same tempo recently.
+
+    The guide is the sum of the separated stems, whichever the job has, not
+    the stems being exported: the alignment then depends only on the song,
+    so stems exported in two batches still line up. Raises LockError."""
+    key = f"{job_id}|{bpm:.6f}|{_lock_grid_hash(grid)}"
+    with _LOCK_PLANS_GUARD:
+        hit = _LOCK_PLANS.get(key)
+        if hit is not None:
+            _LOCK_PLANS.move_to_end(key)
+            return hit
+    stems_dir = (JOBS_DIR / job_id / "stems").resolve()
+    paths = [p for n in STEM_NAMES if (p := stem_path(stems_dir, n)).is_file()]
+    if not paths:
+        paths = [p for n in EXTRA_STEM_NAMES if (p := stem_path(stems_dir, n)).is_file()]
+    guide, sr = read_guide(paths)
+    plan = plan_lock(grid.get("beats") or [], grid.get("bars") or [], bpm, guide, sr)
+    with _LOCK_PLANS_GUARD:
+        _LOCK_PLANS[key] = plan
+        while len(_LOCK_PLANS) > _LOCK_PLANS_KEEP:
+            _LOCK_PLANS.popitem(last=False)
+    return plan
+
+
+async def _resolve_lock(job_id: str, bpm: float) -> tuple[dict, LockPlan]:
+    """The grid and plan for a locked export, or a 422 saying why not."""
+    grid = await asyncio.to_thread(_read_beat_grid, job_id)
+    if grid is None or not grid.get("beats"):
+        raise HTTPException(status_code=422, detail="this song has no beat grid to lock to")
+    try:
+        plan = await asyncio.to_thread(_lock_plan, job_id, grid, bpm)
+    except LockError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return grid, plan
+
+
+def lock_label(bpm: float) -> str:
+    """ "128bpm", "127_5bpm": a file-name-safe tempo tag for a locked export."""
+    return f"{bpm:g}".replace(".", "_") + "bpm"
 
 
 # Transpose on export (#592). The studio shifts pitch in the browser with a
@@ -1998,12 +2067,24 @@ async def get_mixdown(
     prints: str = Query(
         default="", max_length=FX_PRINTS_PARAM_MAX_CHARS, description=FX_PRINTS_QUERY_DESCRIPTION
     ),
+    lock_bpm: float | None = Query(
+        default=None,
+        ge=LOCK_BPM_MIN,
+        le=LOCK_BPM_MAX,
+        description="Lock the mix to a steady grid at this tempo (see grid_lock.py)",
+    ),
 ) -> FileResponse | StreamingResponse:
     """Render a mixdown of the given lanes at the given gains, streamed as WAV,
     MP3, FLAC, or OGG. Mirrors the studio mixer (per-stem volume, mute, solo) so the
     exported file matches what is heard. The master fader is intentionally not
     applied -- it is a monitoring level, not part of the mix. Optional ?start=&end=
     trims to a loop region.
+
+    `lock_bpm` conforms the whole mix to a steady grid at that tempo, as the
+    stems zip does (bar 1 on a whole bar from the start, every beat exactly on
+    the grid). The mix is rendered in song time without its limiter, warped,
+    then limited and encoded, so the ceiling holds on what is delivered. Whole
+    song only: not with a region or a count-in.
 
     `count_in` prepends N bars of click before the audio (issue #269): the stems
     are delayed and the count-in is baked into the click WAV, so the exported
@@ -2029,6 +2110,11 @@ async def get_mixdown(
             detail="start and end are both required and start must be less than end",
         )
     _validate_trim_range(job_id, start, end)
+    if lock_bpm is not None and (start is not None or count_in):
+        raise HTTPException(
+            status_code=422,
+            detail="a locked export is the whole song, without a region or count-in",
+        )
 
     # Refuse rather than export in the wrong key. A build without librubberband
     # cannot pitch-shift at all, and quietly returning the original key would
@@ -2046,6 +2132,13 @@ async def get_mixdown(
     render_lanes, unpitched = _expand_render_lanes(
         job_id, names, parsed_gains, parsed_pitches, lanes=lane_set
     )
+    # The grid is read (cheap) up front for the cache key; the plan itself
+    # only on a cache miss, below.
+    lock_grid: dict | None = None
+    if lock_bpm is not None:
+        lock_grid = await asyncio.to_thread(_read_beat_grid, job_id)
+        if lock_grid is None or not lock_grid.get("beats"):
+            raise HTTPException(status_code=422, detail="this song has no beat grid to lock to")
     # A lane with an effects chain plays its print (Advanced mode).
     render_lanes, prints_fragment = await asyncio.to_thread(
         _apply_prints, job_id, render_lanes, print_map
@@ -2114,11 +2207,14 @@ async def get_mixdown(
         master_fragment,
         lanes_fragment="" if lane_set is None else "l:" + ",".join(sorted(lane_set)),
         prints_fragment=prints_fragment,
+        lock_fragment="" if lock_grid is None else _lock_fragment(lock_grid, lock_bpm),
     )
+    download_name = _mixdown_download_name(job_id, ext, start is not None)
+    if lock_bpm is not None:
+        stem_, dot, suffix = download_name.rpartition(".")
+        download_name = f"{stem_}_{lock_label(lock_bpm)}{dot}{suffix}"
     headers = {
-        "Content-Disposition": (
-            f'attachment; filename="{_mixdown_download_name(job_id, ext, start is not None)}"'
-        ),
+        "Content-Disposition": f'attachment; filename="{download_name}"',
         **(master_headers(plan) if plan is not None else {}),
     }
     cache_path = _MIXDOWN_CACHE_DIR / f"{cache_key}.{ext}"
@@ -2211,6 +2307,73 @@ async def get_mixdown(
         ]
 
     context = f"mixdown job={job_id} ext={ext} stems={stems}"
+    if lock_bpm is not None and lock_grid is not None:
+        try:
+            lock_plan = await asyncio.to_thread(_lock_plan, job_id, lock_grid, lock_bpm)
+        except LockError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        # The mix in song time: the same graph without the limiter, as float,
+        # so nothing is clipped before the warp. The limiter (or the master's
+        # chain) runs after it, on the audio that is actually delivered: the
+        # overlap-add can move a peak by a fraction of a dB.
+        if n > 1:
+            labels = "".join(f"[a{i}]" for i in range(n))
+            pre = f"{labels}amix=inputs={n}:normalize=0,{master}anull[mix]"
+        else:
+            pre = f"[a0]{master}anull[mix]"
+        raw = await _render_to_file(
+            [
+                *cmd,
+                "-filter_complex",
+                ";".join([*filters, pre]),
+                "-map",
+                "[mix]",
+                "-c:a",
+                "pcm_f32le",
+                "-f",
+                "wav",
+            ],
+            ".wav",
+            context=f"{context} lock=raw",
+        )
+        warped = raw.with_name(f".render.{uuid.uuid4().hex}.lock.wav")
+        try:
+            await asyncio.to_thread(warp_file, lock_plan, raw, warped, "FLOAT")
+        except LockError as exc:
+            warped.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        finally:
+            raw.unlink(missing_ok=True)
+
+        def build_locked(trim_db: float = 0.0, _alt: bool = False) -> list[str]:
+            return [
+                ffmpeg_executable(),
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-i",
+                str(warped),
+                "-filter_complex",
+                f"[0:a]{limiter}{trim_filter(trim_db)}[mix]",
+                "-map",
+                "[mix]",
+                *codec,
+                *rate,
+            ]
+
+        try:
+            if plan is not None and master_settings is not None and lossy:
+                rendered, out = await _render_master_verified(
+                    build_locked, f".{ext}", context, master_settings.ceiling, cache_path, cache_key
+                )
+                headers.update(master_headers(plan, out))
+            else:
+                rendered = await _render_to_file(
+                    build_locked(), f".{ext}", context=context, cache_path=cache_path
+                )
+        finally:
+            warped.unlink(missing_ok=True)
+        return FileResponse(rendered, media_type=media_type, headers=headers)
     if plan is not None and master_settings is not None and lossy:
         rendered, out = await _render_master_verified(
             build_cmd, f".{ext}", context, master_settings.ceiling, cache_path, cache_key
@@ -2656,7 +2819,12 @@ def _render_click_stem(click: _ClickStem, reference: Path, fmt: str, workdir: Pa
 
 
 def _add_reaper_project(
-    sources: list[tuple[str, Path]], fmt: str, dest: Path, prefix: str, bpm: float | None
+    sources: list[tuple[str, Path]],
+    fmt: str,
+    dest: Path,
+    prefix: str,
+    bpm: float | None,
+    beats_per_bar: int = 4,
 ) -> None:
     """Blocking: add `<song>.rpp` to the finished zip, naming each of its
     entries by the same arcname, so the project opens wherever the zip is
@@ -2665,7 +2833,9 @@ def _add_reaper_project(
     the rate."""
     info = sf.info(str(sources[0][1]))
     files = [(name, _arcname(prefix, name, fmt)) for name, _p in sources]
-    text = build_rpp(files, fmt, int(info.samplerate), info.frames / info.samplerate, bpm)
+    text = build_rpp(
+        files, fmt, int(info.samplerate), info.frames / info.samplerate, bpm, beats_per_bar
+    )
     with zipfile.ZipFile(dest, "a", zipfile.ZIP_STORED) as zf:
         zf.writestr(f"{prefix or 'stems'}.rpp", text.encode("utf-8"))
 
@@ -2678,22 +2848,37 @@ def _build_stems_zip_with_click(
     click: _ClickStem | None,
     reaper_bpm: float | None = None,
     reaper: bool = False,
+    lock: LockPlan | None = None,
 ) -> None:
     """Blocking: _build_stems_zip, plus the click entry when one is asked for,
     plus a REAPER project for them all when `reaper` is set. The first source
     is the length reference: every stem and take shares the song's frame
-    count."""
-    if click is None:
-        _build_stems_zip(sources, fmt, dest, prefix)
-        if reaper:
-            _add_reaper_project(sources, fmt, dest, prefix, reaper_bpm)
-        return
+    count.
+
+    With `lock`, every source is first warped onto the plan's steady grid
+    (into WAVs beside the zip, transcoded from there like any other source),
+    the click is rendered from the locked grid, and the REAPER project runs
+    at the lock tempo and the grid's meter."""
     with tempfile.TemporaryDirectory(prefix=".zipwork-", dir=dest.parent) as td:
-        path = _render_click_stem(click, sources[0][1], fmt, Path(td))
-        extra = [(CLICK_STEM_NAME, path)] if path is not None else []
+        bpb = 4
+        if lock is not None:
+            warped: list[tuple[str, Path]] = []
+            for i, (name, p) in enumerate(sources):
+                out = Path(td) / f"lock{i}.wav"
+                warp_file(lock, p, out)
+                warped.append((name, out))
+            sources = warped
+            reaper_bpm = lock.bpm
+            bpb = lock.time_signature
+            if click is not None:
+                click = click._replace(grid={**click.grid, "beats": lock.out_beats})
+        extra: list[tuple[str, Path]] = []
+        if click is not None:
+            path = _render_click_stem(click, sources[0][1], fmt, Path(td))
+            extra = [(CLICK_STEM_NAME, path)] if path is not None else []
         _build_stems_zip([*sources, *extra], fmt, dest, prefix)
         if reaper:
-            _add_reaper_project([*sources, *extra], fmt, dest, prefix, reaper_bpm)
+            _add_reaper_project([*sources, *extra], fmt, dest, prefix, reaper_bpm, bpb)
 
 
 @router.get("/jobs/{job_id}/stems/all.zip")
@@ -2714,8 +2899,22 @@ async def get_all_stems_zip(
         default=DEFAULT_CLICK_SOUND, max_length=32, description=CLICK_SOUND_QUERY_DESCRIPTION
     ),
     reaper: bool = Query(default=False, description="Add a REAPER project (.rpp) for the stems"),
+    lock_bpm: float | None = Query(
+        default=None,
+        ge=LOCK_BPM_MIN,
+        le=LOCK_BPM_MAX,
+        description="Lock every file to a steady grid at this tempo (see grid_lock.py)",
+    ),
 ) -> FileResponse:
     """Bundle the requested stems into a single ZIP, named after the song.
+
+    `lock_bpm` conforms every file to an exact, constant tempo: beat i of the
+    grid lands at exactly i * 60 / lock_bpm seconds after the first downbeat,
+    and the first downbeat on a whole bar from the start of the file (silence
+    is added in front when needed). A target near half or double the grid's
+    tempo locks a half- or double-time grid rather than changing the song's
+    speed. 422 when there is no grid, the target is more than 25% from the
+    song's tempo, or the grid has a missing or extra beat.
 
     `reaper` adds `<song>.rpp`: a REAPER project with one track per file in
     the zip (the click too, when asked for), at the song's sample rate and
@@ -2790,7 +2989,11 @@ async def get_all_stems_zip(
         raise HTTPException(status_code=404, detail="no stems found")
 
     click_stem: _ClickStem | None = None
-    grid = await asyncio.to_thread(_read_beat_grid, job_id) if (click or reaper) else None
+    lock_plan: LockPlan | None = None
+    if lock_bpm is not None:
+        grid, lock_plan = await _resolve_lock(job_id, lock_bpm)
+    else:
+        grid = await asyncio.to_thread(_read_beat_grid, job_id) if (click or reaper) else None
     reaper_bpm: float | None = None
     if grid is not None and isinstance(grid.get("bpm"), (int, float)):
         reaper_bpm = float(grid["bpm"])
@@ -2812,16 +3015,23 @@ async def get_all_stems_zip(
     tmp_path = Path(tmp)
     temp = _ZipTemp(tmp_path)
 
+    prefix = _title_slug(job.title)
+    if lock_plan is not None:
+        # Tagged in every file name: a locked stem dragged out of the zip
+        # must not be mistaken for the original next to it.
+        prefix = f"{prefix}_{lock_label(lock_plan.bpm)}" if prefix else lock_label(lock_plan.bpm)
+
     def build() -> None:
         try:
             _build_stems_zip_with_click(
                 sources,
                 fmt,
                 tmp_path,
-                _title_slug(job.title),
+                prefix,
                 click_stem,
                 reaper_bpm=reaper_bpm,
                 reaper=reaper,
+                lock=lock_plan,
             )
         except Exception:
             # Logged here: after a cancel nobody awaits the thread.
@@ -2839,7 +3049,8 @@ async def get_all_stems_zip(
         temp.end("request")
         raise
 
-    filename = f"{_safe_title(job.title)}_{'reaper' if reaper else 'stems'}.zip"
+    tag = f"_{lock_label(lock_bpm)}" if lock_bpm is not None else ""
+    filename = f"{_safe_title(job.title)}_{'reaper' if reaper else 'stems'}{tag}.zip"
     return FileResponse(
         tmp_path,
         media_type="application/zip",

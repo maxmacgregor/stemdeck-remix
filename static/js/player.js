@@ -35,8 +35,10 @@ import {
   metronome, setMetronome, metronomeEnabled, metronomeVolume, metronomeBeatsPerBar,
   metronomeCountInBars, metronomeGrouping, metronomeSound,
   exportClickEl, exportClickWrap, exportCountInEl, exportCountInWrap,
+  exportLockEl, exportLockBpmEl, exportLockWrap,
   setMetronomeHasBars, transposeExportAvailable,
 } from "./state.js";
+import { lockProblem, defaultLockBpm, lockLabel } from "./gridLock.js";
 import { transposeExportBlocked } from "./transposeExport.js";
 import { createAudioEngine, estimateDecodedBytes } from "./audioEngine.js";
 import { createChunkedAudioEngine } from "./chunkedAudioEngine.js";
@@ -51,7 +53,7 @@ import { exportMasterParam, setMixSource, resetForSong as resetMasterForSong } f
 import { vuLevel } from "./vuScale.js";
 import { createMetronome } from "./metronome.js";
 import { DEFAULT_CLICK_SOUND } from "./clickSounds.js";
-import { initBeatGrid, destroyBeatGrid } from "./beatgrid.js";
+import { initBeatGrid, destroyBeatGrid, getBeats as getGridBeats } from "./beatgrid.js";
 import { setBeatGridAvailable, syncBeatGridButtons } from "./beatgridUi.js";
 import {
   loadMixIntoState, resetMixerState, refreshMixerVisuals,
@@ -2152,6 +2154,9 @@ function _clickParams(q) {
 // existed, and the only sensible reading of "count me in" with no length given.
 function _countInParam(q) {
   if (!exportCountInEl?.checked || exportCountInEl.disabled) return;
+  // A locked export is the whole song from a bar line; the server refuses a
+  // count-in with it, so the box is held off while the lock is on.
+  if (exportLockBpm() !== null) return;
   q.set("count_in", String(metronomeCountInBars > 0 ? metronomeCountInBars : 1));
   // The count-in's tempo/meter follow the same rate and accent the click uses,
   // so pass them even when the click itself is not being baked in.
@@ -2169,6 +2174,64 @@ export function setExportClickAvailable(on) {
     if (!on) el.checked = false;
     wrap?.classList.toggle("disabled", !on);
   }
+  // The lock needs the same grid. The tick survives a song change (a DJ
+  // locks song after song); the tempo goes back to following the new grid.
+  if (exportLockEl) {
+    exportLockEl.disabled = !on;
+    exportLockWrap?.classList.toggle("disabled", !on);
+  }
+  if (exportLockBpmEl) {
+    exportLockBpmEl.disabled = !on;
+    exportLockBpmEl.dataset.auto = "1";
+    exportLockBpmEl.value = "";
+  }
+}
+
+// ── Lock to steady tempo (gridLock.js, app/pipeline/grid_lock.py) ──
+
+/**
+ * Fill the lock tempo from the grid as edited (its tempo to the nearest whole
+ * BPM), unless the user has typed their own for this song.
+ */
+export function syncExportLockDefault() {
+  if (!exportLockBpmEl || exportLockBpmEl.dataset.auto === "0") return;
+  const bpm = defaultLockBpm(getGridBeats());
+  exportLockBpmEl.value = bpm === null ? "" : String(bpm);
+}
+
+/** The tempo an export locks to, or null when the lock is off. */
+export function exportLockBpm() {
+  if (!exportLockEl?.checked || exportLockEl.disabled) return null;
+  const v = parseFloat(exportLockBpmEl?.value ?? "");
+  return Number.isFinite(v) ? v : NaN;
+}
+
+/** Why the lock as set cannot export, as a message, or null when it can. */
+export function exportLockProblem() {
+  const bpm = exportLockBpm();
+  if (bpm === null) return null;
+  const p = lockProblem(getGridBeats(), bpm);
+  if (!p) return null;
+  if (p.kind === "grid") return t("export.lockNoGrid");
+  if (p.kind === "range") return t("export.lockRange");
+  if (p.kind === "far") {
+    return t("export.lockFar", { bpm: String(bpm), song: p.songBpm.toFixed(1) });
+  }
+  const m = Math.floor(p.at / 60);
+  const s = (p.at - m * 60).toFixed(1).padStart(4, "0");
+  return t("export.lockGap", { at: `${m}:${s}` });
+}
+
+function _lockParam(q) {
+  const bpm = exportLockBpm();
+  if (bpm === null || !Number.isFinite(bpm)) return;
+  q.set("lock_bpm", String(bpm));
+}
+
+/** "_128bpm" for a locked export's file name, "" otherwise. */
+function _lockTag() {
+  const bpm = exportLockBpm();
+  return bpm === null || !Number.isFinite(bpm) ? "" : `_${lockLabel(bpm)}`;
 }
 
 // Dynamic mixdown URL for the current mixer state. Returns null (no download)
@@ -2196,6 +2259,9 @@ function _mixdownUrl(ext, region, prints = "") {
   if (region) {
     q.set("start", loopStart.toFixed(3));
     q.set("end", loopEnd.toFixed(3));
+  } else {
+    // Whole-song exports only: a region is never locked.
+    _lockParam(q);
   }
   _clickParams(q);
   _countInParam(q);
@@ -2220,7 +2286,8 @@ function _exportFilename(ext) {
     .replace(/_{2,}/g, "_")
     .slice(0, 80)
     .replace(/^_+|_+$/g, "");
-  return safe ? `${safe}_exported_mix.${ext}` : `exported_mix.${ext}`;
+  const tag = _lockTag();
+  return safe ? `${safe}_exported_mix${tag}.${ext}` : `exported_mix${tag}.${ext}`;
 }
 
 // The download functions return true when a download was triggered and false
@@ -2312,8 +2379,10 @@ function _stemsZipRequest(format, reaper) {
     .slice(0, 80)
     .replace(/^_+|_+$/g, "");
   const kind = reaper ? "reaper" : "stems";
-  const filename = safe ? `${safe}_${kind}.zip` : `${kind}.zip`;
+  const tag = _lockTag();
+  const filename = safe ? `${safe}_${kind}${tag}.zip` : `${kind}${tag}.zip`;
   const q = new URLSearchParams({ format, stems: names.join(",") });
+  _lockParam(q);
   // Include click track: the zip gets the click as its own file too, lined up
   // with the stems (#805). The count-in is a mix-export option only: the
   // stems in a zip start at the song's first sample, so there is nowhere

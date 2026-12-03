@@ -20,6 +20,7 @@
 // scroll and resize.
 
 import { storeGet, storeSet } from "./utils.js";
+import { suspectBeats, halveBeats, doubleBeats, gridBpm } from "./gridLock.js";
 
 const MIN_GAP = 0.01;          // seconds; keeps the grid strictly increasing
 const HIT_PX = 6;              // pointer distance that counts as grabbing a beat
@@ -42,6 +43,8 @@ const COLORS = {
   anchor: "#e8c840",
   hover: "#ffffff",
   onset: "rgba(0,200,160,0.35)",
+  suspect: "#e5574e",
+  suspectFill: "rgba(229,87,78,0.16)",
 };
 
 let _jobId = null;
@@ -56,6 +59,9 @@ let _beats = [];
 let _bars = [];            // [{ beat: index, beats_per_bar: n }]
 let _onsets = [];
 let _anchors = new Set();  // beat indices the user has explicitly positioned
+// Beats whose next interval breaks the local tempo: a missed or extra beat,
+// and exactly where a locked export (gridLock.js) would stretch hard or refuse.
+let _suspects = new Set();
 
 let _editing = false;
 let _tool = "move";        // move | insert | delete | bar
@@ -253,8 +259,26 @@ export function setBarLengthAt(idx, n) {
 
 // ─── persistence ────────────────────────────────────────────
 
+function _refreshSuspects() {
+  _suspects = new Set(suspectBeats(_beats));
+}
+
+const _commitListeners = new Set();
+/** Run `fn` after every committed grid change (edit, undo, reset, load). */
+export function onBeatGridCommit(fn) {
+  _commitListeners.add(fn);
+  return () => _commitListeners.delete(fn);
+}
+function _notifyCommit() {
+  for (const fn of _commitListeners) {
+    try { fn(); } catch (e) { console.warn("[beatgrid] commit listener failed:", e); }
+  }
+}
+
 function _commit() {
   _dirty = true;
+  _refreshSuspects();
+  _notifyCommit();
   _onChange?.(_beats.slice(), _bars.map((b) => ({ ...b })));
   _render();
   if (_saveTimer !== null) clearTimeout(_saveTimer);
@@ -299,6 +323,8 @@ export async function resetBeatGrid() {
     _bars = (grid.bars || []).slice();
     _anchors = new Set();
     _dirty = false;
+    _refreshSuspects();
+    _notifyCommit();
     _onChange?.(_beats.slice(), _bars.slice());
     _render();
     return grid;
@@ -376,8 +402,9 @@ function _render() {
     const isBar = _bars.some((b) => b.beat === i)
       || (_bars.length > 0 && _isDownbeat(i));
     const isAnchor = _anchors.has(i);
-    if (!isBar && !isAnchor && !beatsVisible) continue;
-    if (!isBar && !isAnchor && x - lastX < minPx) continue;
+    const isSuspect = _editing && _suspects.has(i);
+    if (!isBar && !isAnchor && !isSuspect && !beatsVisible) continue;
+    if (!isBar && !isAnchor && !isSuspect && x - lastX < minPx) continue;
     lastX = x;
 
     _ctx.beginPath();
@@ -398,6 +425,15 @@ function _render() {
     if (isAnchor && _editing) {
       _ctx.fillStyle = COLORS.anchor;
       _ctx.fillRect(x - 3, 0, 6, 5);
+    }
+    if (isSuspect && i + 1 < _beats.length) {
+      // The whole suspect interval, shaded, so a hole reads as a hole even at
+      // full-track zoom, where a single line would be lost among the others.
+      const span = Math.max(2, Math.round(_timeToFrac(_beats[i + 1]) * w) - x);
+      _ctx.fillStyle = COLORS.suspectFill;
+      _ctx.fillRect(x, 0, span, h);
+      _ctx.fillStyle = COLORS.suspect;
+      _ctx.fillRect(x, h - 4, span, 4);
     }
   }
 }
@@ -522,6 +558,8 @@ export function initBeatGrid({ jobId, grid, duration, onChange }) {
   _undo = [];
   _redo = [];
   _dirty = false;
+  _refreshSuspects();
+  _notifyCommit();
   _onChange = onChange || null;
 
   _host = document.querySelector(".waves-column");
@@ -567,6 +605,7 @@ export function destroyBeatGrid() {
   _bars = [];
   _onsets = [];
   _anchors = new Set();
+  _suspects = new Set();
   _undo = [];
   _redo = [];
   _editing = false;
@@ -611,3 +650,40 @@ export const getBeatGridSnap = () => _snap;
 
 export const getBeats = () => _beats.slice();
 export const getBars = () => _bars.map((b) => ({ ...b }));
+
+// ─── whole-grid tools ───────────────────────────────────────
+
+/**
+ * Halve or double the grid's pulse in one undoable step: the fix for the
+ * detector's commonest mistake, a grid at double or half the song's tempo,
+ * which no amount of per-beat editing repairs. Bar lines stay where they are
+ * (gridLock.js halveBeats / doubleBeats).
+ */
+export function halveBeatGrid() {
+  if (_beats.length < 4) return;
+  _pushUndo();
+  const next = halveBeats(_beats, _bars);
+  _beats = next.beats;
+  _bars = next.bars;
+  _anchors = new Set();
+  _commit();
+}
+
+export function doubleBeatGrid() {
+  if (_beats.length < 2) return;
+  _pushUndo();
+  const next = doubleBeats(_beats, _bars);
+  _beats = next.beats;
+  _bars = next.bars;
+  _anchors = new Set();
+  _commit();
+}
+
+/** Indices of suspect beats, ascending. */
+export const getSuspectBeats = () => [..._suspects].sort((a, b) => a - b);
+
+/** The grid's tempo as edited (its median interval), or NaN. */
+export const getGridBpm = () => gridBpm(_beats);
+
+/** The song length the grid is drawn against, in seconds. */
+export const getGridDuration = () => _duration;
