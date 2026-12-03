@@ -182,6 +182,11 @@
       "specs": ["timeline-tags"]
     },
     {
+      "why": "Lock to steady tempo: the warp, the export lock row and its server params, and the grid editor tools that prepare a grid for it (tempo readout, half/double, suspect beats)",
+      "paths": ["app/pipeline/grid_lock.py", "static/js/gridLock.js", "static/js/beatgrid.js", "static/js/beatgridUi.js", "static/js/player.js", "static/js/main.js"],
+      "specs": ["grid-lock", "grid-value-box", "export-menu", "help-mode"]
+    },
+    {
       "why": "Beat grid, metronome and count-in",
       "paths": ["static/js/beatgrid.js", "static/js/beatgridUi.js", "static/js/metronome.js", "static/js/clickSounds.js", "app/pipeline/click_render.py", "app/pipeline/click_sounds.py"],
       "specs": ["click-track", "click-sound", "count-in-replay", "lane-alignment", "footer-fit", "zoom", "live-wave"]

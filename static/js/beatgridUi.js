@@ -6,14 +6,19 @@
 import {
   bgToolbar, bgUndoBtn, bgRedoBtn, bgResetBtn, bgDoneBtn,
   bgRippleEl, bgSnapEl, bgBarLenEl, bgHintEl, metronome, metroEditBtn,
+  bgTempoEl, bgHalveBtn, bgDoubleBtn, bgSuspectBtn,
 } from "./state.js";
 import {
   setBeatGridEditing, isBeatGridEditing, setBeatGridTool, getBeatGridTool,
   setBeatGridRipple, getBeatGridRipple, setBeatGridSnap, getBeatGridSnap,
   undoBeatGrid, redoBeatGrid, resetBeatGrid, canUndo, canRedo,
   barLengthAt, setBarLengthAt, getBeats,
+  halveBeatGrid, doubleBeatGrid, getSuspectBeats, getGridBpm, getGridDuration, onBeatGridCommit,
 } from "./beatgrid.js";
-import { applyMetronomeAccent, toggleMetronome, onMetronomeToggle } from "./transport.js";
+import {
+  applyMetronomeAccent, toggleMetronome, onMetronomeToggle, setPlayheadTime, transport,
+} from "./transport.js";
+import { t } from "./i18n.js";
 
 const TOOL_BTNS = [
   ["bg-tool-move", "move", "Drag a beat to retime the region. Alt-drag moves one beat."],
@@ -32,13 +37,52 @@ function _syncTools() {
     const on = tool === active;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-checked", on ? "true" : "false");
-    if (on && bgHintEl) bgHintEl.textContent = hint;
+    // The hint is cut to one line beside the tempo tools; the title keeps it whole.
+    if (on && bgHintEl) bgHintEl.textContent = bgHintEl.title = hint;
   }
 }
 
 export function syncBeatGridButtons() {
   if (bgUndoBtn) bgUndoBtn.disabled = !canUndo();
   if (bgRedoBtn) bgRedoBtn.disabled = !canRedo();
+  _syncGridReadout();
+}
+
+/** The tempo readout and the suspect-beat counter, from the grid as edited. */
+function _syncGridReadout() {
+  const bpm = getGridBpm();
+  if (bgTempoEl) {
+    bgTempoEl.textContent = Number.isFinite(bpm) ? t("beatgrid.tempo", { bpm: bpm.toFixed(2) }) : "–";
+  }
+  if (bgSuspectBtn) {
+    const n = getSuspectBeats().length;
+    bgSuspectBtn.classList.toggle("hidden", n === 0);
+    bgSuspectBtn.textContent = t("beatgrid.suspect", { n });
+  }
+}
+
+/**
+ * Move the playhead to just before the next suspect beat after it, wrapping
+ * to the first, and bring it into view: the beat is checked by ear, so the
+ * playhead lands a beat early to hear the lead-in to it.
+ */
+function _jumpToNextSuspect() {
+  const beats = getBeats();
+  const suspects = getSuspectBeats();
+  if (!suspects.length) return;
+  const now = transport()?.getCurrentTime?.() ?? 0;
+  const lead = (i) => Math.max(0, beats[Math.max(0, i - 1)]);
+  const next = suspects.find((i) => lead(i) > now + 0.05) ?? suspects[0];
+  const at = lead(next);
+  setPlayheadTime(at);
+  const wave = document.getElementById("wave-scroll");
+  const duration = getGridDuration();
+  if (wave && duration > 0 && wave.scrollWidth > wave.clientWidth) {
+    const x = (beats[next] / duration) * wave.scrollWidth;
+    if (x < wave.scrollLeft + 24 || x > wave.scrollLeft + wave.clientWidth - 160) {
+      wave.scrollLeft = Math.max(0, x - wave.clientWidth / 3);
+    }
+  }
 }
 
 /** Reflect the bar length in force at the current grid position. */
@@ -107,6 +151,17 @@ export function wireBeatGridUi() {
   metroEditBtn?.addEventListener("click", () => toggleBeatGridEditor());
   onMetronomeToggle((on) => {
     if (!on && isBeatGridEditing()) toggleBeatGridEditor(false);
+  });
+
+  bgHalveBtn?.addEventListener("click", () => { halveBeatGrid(); _syncBarLen(); syncBeatGridButtons(); });
+  bgDoubleBtn?.addEventListener("click", () => { doubleBeatGrid(); _syncBarLen(); syncBeatGridButtons(); });
+  bgSuspectBtn?.addEventListener("click", _jumpToNextSuspect);
+  // Every committed change (a drag, an insert, undo, a new song) refreshes
+  // the readout, whichever control made it.
+  onBeatGridCommit(() => {
+    _syncGridReadout();
+    if (bgUndoBtn) bgUndoBtn.disabled = !canUndo();
+    if (bgRedoBtn) bgRedoBtn.disabled = !canRedo();
   });
 
   bgUndoBtn?.addEventListener("click", () => { undoBeatGrid(); syncBeatGridButtons(); });

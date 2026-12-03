@@ -48,16 +48,26 @@ def build_rpp(
     sample_rate: int,
     length_s: float,
     bpm: float | None,
+    beats_per_bar: int = 4,
 ) -> str:
     """The project text. `files` is (track name, file name) per track, in
-    order; each file name is relative to the .rpp."""
+    order; each file name is relative to the .rpp.
+
+    For stems locked to a steady grid (app/pipeline/grid_lock.py) `bpm` is
+    the lock tempo, exact rather than a median, and the stems' first downbeat
+    sits on a whole bar from 0, so REAPER's bar lines match the song's bars;
+    `beats_per_bar` then sets the time signature to match."""
     source_type = _SOURCE_TYPES[fmt]
     tempo = bpm if bpm and _MIN_BPM <= bpm <= _MAX_BPM else DEFAULT_BPM
+    num = beats_per_bar if 1 <= beats_per_bar <= 32 else 4
     lines = [
         f'<REAPER_PROJECT 0.1 "7.0" {int(time.time())}',
         "  RIPPLE 0",
         f"  SAMPLERATE {int(sample_rate)} 0 0",
-        f"  TEMPO {tempo:.6g} 4 4",
+        # %.10g: a locked 128 BPM must read back as exactly 128, and a lock
+        # at 127.5 as 127.5, never rounded to the six digits that suit a
+        # measured median.
+        f"  TEMPO {tempo:.10g} {num} 4",
     ]
     for track, file in files:
         lines += [
