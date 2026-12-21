@@ -11,6 +11,7 @@
     <link rel="stylesheet" href="/css/waves.css" />
     <link rel="stylesheet" href="/css/recording.css" />
     <link rel="stylesheet" href="/css/daw.css" />
+    <link rel="stylesheet" href="/css/arrange.css" />
     <link rel="stylesheet" href="/css/eq.css" />
     <link rel="stylesheet" href="/css/fx.css" />
     <link rel="stylesheet" href="/css/mastering.css" />
@@ -615,6 +616,11 @@
                 <button class="sections-add-btn-label" id="sectionsAddBtn" type="button" title="Add section" aria-label="Add section" data-i18n-aria-label="sections.addAria">
                   <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                   <span data-i18n="sections.add">Add</span>
+                </button>
+                <!-- The structure editor (arranger.js). An icon only, for the
+                     same 300px column the Hide button below explains. -->
+                <button class="sections-add-btn-label sections-arrange-btn" id="sectionsArrangeBtn" type="button" title="Arrange: reorder, repeat or cut the song's sections, and save it as an edit" aria-label="Arrange the song" data-i18n-title="arrange.openTitle" data-i18n-aria-label="arrange.openAria">
+                  <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="7" height="6" rx="1"/><rect x="14" y="13" width="7" height="6" rx="1"/><path d="M14 8h4l-2-2M18 8l-2 2M10 16H6l2 2M6 16l2-2"/></svg>
                 </button>
                 <!-- The bar's own way out, so dismissing it does not mean
                      finding Collapse > Sections first (#634). It is that same
@@ -1465,6 +1471,45 @@
     <!-- Failure detail dialog (opened from a notification card). The report
          link is a plain external anchor: the global handler in main.js routes
          it through Tauri's open_url on desktop and a new tab in a browser. -->
+    <!-- The structure editor (arranger.js): the song's sections in a new
+         order, rendered as a new song. -->
+    <div class="about-backdrop hidden" id="arrangeDialog" role="dialog" aria-modal="true" aria-labelledby="arrangeHeading">
+      <div class="about-card arrange-card">
+        <button class="about-close" id="arrangeClose" type="button" aria-label="Close the arranger" data-i18n-aria-label="arrange.closeAria">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+        <header class="arrange-head">
+          <h2 id="arrangeHeading" data-i18n="arrange.heading">Arrange</h2>
+          <span class="arrange-song" id="arrangeSong"></span>
+        </header>
+        <h3 class="arrange-label" data-i18n="arrange.partsLabel">Parts of the song</h3>
+        <p class="arrange-hint" data-i18n="arrange.partsHint">Click a part to add it to the end of your edit. Parts are cut on bar lines.</p>
+        <div class="arrange-palette" id="arrangePalette"></div>
+        <div class="arrange-edit-head">
+          <h3 class="arrange-label" data-i18n="arrange.editLabel">Your edit</h3>
+          <span class="arrange-summary" id="arrangeSummary" aria-live="polite"></span>
+        </div>
+        <div class="arrange-strip" id="arrangeStrip" role="list" aria-label="Your edit, in order" data-i18n-aria-label="arrange.stripAria"></div>
+        <div class="arrange-tools-row">
+          <button class="arrange-btn" id="arrangeUndo" type="button" data-i18n="arrange.undo">Undo</button>
+          <button class="arrange-btn" id="arrangeReset" type="button" data-i18n="arrange.reset">Start from the song</button>
+          <button class="arrange-btn" id="arrangeClearAll" type="button" data-i18n="arrange.clear">Clear</button>
+          <button class="arrange-btn arrange-preview" id="arrangePreview" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7z"/></svg>
+            <span class="arrange-preview-label" data-i18n="arrange.preview">Preview</span>
+          </button>
+        </div>
+        <div class="arrange-footer">
+          <label class="arrange-name">
+            <span data-i18n="arrange.nameLabel">Name</span>
+            <input type="text" id="arrangeTitle" maxlength="60" autocomplete="off" spellcheck="false">
+          </label>
+          <button class="about-link about-link-accent arrange-create" id="arrangeCreate" type="button" data-i18n="arrange.create">Save as a new song</button>
+        </div>
+        <p class="arrange-status" id="arrangeStatus" role="status"></p>
+      </div>
+    </div>
+
     <div class="about-backdrop hidden" id="failureDialog" role="dialog" aria-modal="true" aria-labelledby="failureTitle">
       <div class="about-card failure-card">
         <button class="about-close" id="failureClose" type="button" aria-label="Close failure dialog" data-i18n-aria-label="failure.closeAria">

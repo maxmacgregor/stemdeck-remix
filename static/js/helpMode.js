@@ -161,6 +161,7 @@ const HELP = [
   ["#sectionsAddBtn", "help.addSection"],
   ["#sectionsClearBtn", "help.clearSections"],
   ["#sectionsHideBtn", "help.sectionsHide"],
+  ["#sectionsArrangeBtn", "help.arrange"],
   [".section-block .section-lock", "help.sectionLock"],
   [".section-block .section-del", "help.sectionDelete"],
   [".section-block", "help.section"],

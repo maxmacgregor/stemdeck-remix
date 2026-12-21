@@ -785,3 +785,35 @@ def compute_beat_grid(stems_dir: Path) -> dict | None:
     except Exception:
         logger.exception("beatgrid failed for %s", stems_dir)
         return None
+
+
+USER_GRID_FILE = "beats.user.json"
+
+
+def read_effective_grid(stems_dir: Path) -> dict | None:
+    """The beat grid a song plays with: the detected `beats.json`, with the
+    beats and bar marks of the user's edits (beats.user.json) in place of the
+    detected ones when there are any. The detected onsets are kept: the grid
+    editor snaps to them, and editing never changes them.
+
+    None when there is no detected grid or it cannot be read. Unreadable
+    edits are ignored, leaving the detected grid."""
+    try:
+        grid = json.loads((stems_dir / "beats.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(grid, dict):
+        return None
+    user_path = stems_dir / USER_GRID_FILE
+    if user_path.is_file():
+        try:
+            edits = json.loads(user_path.read_text(encoding="utf-8"))
+            if isinstance(edits.get("beats"), list) and edits["beats"]:
+                grid["beats"] = edits["beats"]
+                grid["bars"] = edits.get("bars") or []
+                grid["edited"] = True
+        except (OSError, json.JSONDecodeError, AttributeError):
+            logger.warning("ignoring unreadable beat edits in %s", stems_dir)
+    grid.setdefault("bars", [])
+    grid.setdefault("edited", False)
+    return grid

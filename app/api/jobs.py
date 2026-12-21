@@ -90,6 +90,7 @@ from app.pipeline.analyze import dynamic_range_db, measure_loudness
 from app.pipeline.artist_lookup import tagged_artist_name
 from app.pipeline.audio_tags import probe_tags
 from app.pipeline.backing import forget_job as forget_backing
+from app.pipeline.beatgrid import read_effective_grid
 from app.pipeline.collect import merge_stem_peaks, presence_for_split, remove_job_dir
 from app.pipeline.download import InvalidYouTubeURL, fetch_audio_tags, validate_youtube_url
 from app.pipeline.errors import classify_failure
@@ -2434,29 +2435,12 @@ def get_beats(job_id: str) -> Response:
     if job is None or job.status != "done":
         raise HTTPException(status_code=404, detail="job not ready")
 
-    computed_path, user_path = _beats_paths(job_id)
-    if not computed_path.is_file():
+    computed_path, _ = _beats_paths(job_id)
+    grid = read_effective_grid(computed_path.parent)
+    if grid is None:
+        if computed_path.is_file():
+            logger.error("unreadable beat grid for %s", job_id)
         raise HTTPException(status_code=404, detail="beat grid not found")
-    try:
-        grid = json.loads(computed_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.exception("unreadable beat grid for %s", job_id)
-        raise HTTPException(status_code=404, detail="beat grid not found") from exc
-
-    # User edits override the detected beats but keep the computed onsets,
-    # which the editor still needs for snapping and which editing never changes.
-    if user_path.is_file():
-        try:
-            edits = json.loads(user_path.read_text(encoding="utf-8"))
-            if isinstance(edits.get("beats"), list) and edits["beats"]:
-                grid["beats"] = edits["beats"]
-                grid["bars"] = edits.get("bars") or []
-                grid["edited"] = True
-        except (OSError, json.JSONDecodeError):
-            logger.warning("ignoring unreadable beat edits for %s", job_id)
-
-    grid.setdefault("bars", [])
-    grid.setdefault("edited", False)
     return JSONResponse(grid, headers={"Cache-Control": "no-store"})
 
 

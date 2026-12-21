@@ -14,7 +14,8 @@ import { wireJobForm, showError } from "./job.js";
 import { initSearch } from "./search.js";
 import { wireTransportButtons } from "./transport.js";
 import { wireBeatGridUi } from "./beatgridUi.js";
-import { togglePlayPause, updateLoopRegionVisual, toggleMetronome, transport, setPlayheadTime, setLoopRange, clearLoop, isCountInRunning } from "./transport.js";
+import { togglePlayPause, resumePlayback, updateLoopRegionVisual, toggleMetronome, transport, setPlayheadTime, setLoopRange, clearLoop, isCountInRunning } from "./transport.js";
+import { setArrangerBridge, wireArranger } from "./arranger.js";
 import { setSectionsLoopBridge, refreshSectionsAddState } from "./sections.js";
 import { setTimelineTagsBridge, seekToTagForKey, shortcutIndex, refreshTagLoopState } from "./timelineTags.js";
 import { wireStemListControls, laneDragIcon } from "./mixer.js";
@@ -513,6 +514,16 @@ setTimelineTagsBridge({
   setLoopRange,
   clearLoop,
 });
+// The structure editor's preview plays the arrangement by moving the playhead.
+setArrangerBridge({
+  getTime: () => transport()?.getCurrentTime() ?? null,
+  isPlaying: () => Boolean(transport()?.isPlaying()),
+  seek: setPlayheadTime,
+  play: resumePlayback,
+  pause: () => { if (transport()?.isPlaying()) togglePlayPause(); },
+  clearLoop,
+});
+wireArranger();
 onLoopChange(refreshTagLoopState);
 wireBeatGridUi();
 wireFooterControls();

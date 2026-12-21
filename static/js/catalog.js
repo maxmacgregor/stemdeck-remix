@@ -663,6 +663,17 @@ export function getTrackSummary(trackId) {
   };
 }
 
+/**
+ * Put a song the server has just finished into the library, from its state
+ * (GET /api/jobs/{id}), as the startup sync adopts one: an edit made in the
+ * structure editor (arranger.js).
+ */
+export function addFinishedSongToLibrary(state) {
+  const track = stateMetadataToTrack(state, { id: state.job_id, status: state.status });
+  track.id = state.job_id;
+  addTrackToLibrary(track);
+}
+
 /** Open a library song in the studio, as a click on its row does. */
 export function openTrackInStudio(trackId) {
   return loadTrackIntoStudio(trackId);
