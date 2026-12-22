@@ -1877,16 +1877,13 @@ async function init() {
   }
   let data;
   try {
-    [data] = await Promise.all([
-      api(`/api/jobs/${S.jobId}/remixes`),
-      fetch(`/api/jobs/${S.jobId}/stems/beats.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
-        .then((g) => { S.beats = Array.isArray(g?.beats) ? g.beats : []; }),
-    ]);
+    data = await api(`/api/jobs/${S.jobId}/remixes`);
   } catch (e) {
     fail(`This song could not be opened (${esc(e.message)}). It may still be processing. <a href="/" style="color:var(--accent)">Back to the studio</a>`);
     return;
   }
   S.song = data.song;
+  S.beats = data.song.beats;
   S.remixes = data.remixes;
   el.title.textContent = S.song.title || "Untitled";
   document.title = `Remix · ${S.song.title || "StemDeck"}`;

@@ -194,6 +194,17 @@ def test_export_renders_the_arrangement(client, jobs_dir, tmp_path):
     assert mp3.status_code == 200 and mp3.headers["content-type"] == "audio/mpeg"
 
 
+def test_corrected_beats_are_the_ones_used(client, jobs_dir, tmp_path):
+    _song(jobs_dir)
+    # The grid editor found the song is really 60 BPM: a bar is four seconds.
+    fixed = [float(i) for i in range(8)]
+    assert client.patch(f"/api/jobs/{SONG}/beats", json={"beats": fixed}).status_code == 200
+    assert client.get(f"/api/jobs/{SONG}/remixes").json()["song"]["beats"] == fixed
+    rid = client.post(f"/api/jobs/{SONG}/remixes", json={"clips": [_clip("a", 0, 1)]}).json()["id"]
+    res = client.get(f"/api/jobs/{SONG}/remixes/{rid}/export.wav")
+    assert len(_decode(res.content, ".wav", tmp_path)) == pytest.approx(4 * SR, abs=2)
+
+
 def test_a_song_without_a_beat_grid_still_exports(client, jobs_dir, tmp_path):
     _song(jobs_dir, beats=False)
     rid = client.post(f"/api/jobs/{SONG}/remixes", json={"clips": [_clip("a", 1, 2)]}).json()["id"]

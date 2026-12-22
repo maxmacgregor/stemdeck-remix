@@ -10,7 +10,6 @@ GET    /api/jobs/{id}/remixes/{rid}/export.{wav,mp3}
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -23,6 +22,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from app.api.stems import _read_beat_grid
 from app.core import arrangement
 from app.core.config import JOB_ID_RE, JOBS_DIR
 from app.core.registry import get as registry_get
@@ -80,12 +80,11 @@ def _check_remix_id(remix_id: str) -> None:
         raise HTTPException(status_code=404, detail="remix not found")
 
 
-def _beats(job_dir: Path) -> dict[str, Any]:
-    try:
-        raw = json.loads((job_dir / "stems" / "beats.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+def _beats(job_id: str) -> dict[str, Any]:
+    """The song's grid, with the grid editor's corrections. The page gets its
+    beats from here too, so it and the export always cut in the same places."""
+    grid = _read_beat_grid(job_id)
+    return grid if isinstance(grid, dict) else {}
 
 
 def _duration(job: Any, beats: dict[str, Any]) -> float:
@@ -102,7 +101,7 @@ def _body(body: RemixBody) -> dict[str, Any]:
 @router.get("/{job_id}/remixes")
 def list_remixes(job_id: str) -> dict:
     job, job_dir = _job_dir(job_id)
-    beats = _beats(job_dir)
+    beats = _beats(job_id)
     stems_dir = job_dir / "stems"
     return {
         "job_id": job_id,
@@ -116,6 +115,7 @@ def list_remixes(job_id: str) -> dict:
                 for name in remix_render.song_stems(stems_dir)
             ],
             "has_beats": bool(beats.get("beats")),
+            "beats": beats.get("beats") or [],
         },
         "remixes": arrangement.load_remixes(job_dir),
     }
@@ -185,7 +185,7 @@ async def export_remix(job_id: str, remix_id: str, ext: Literal["wav", "mp3"]) -
         raise HTTPException(status_code=404, detail="remix not found")
     if not remix["clips"]:
         raise HTTPException(status_code=422, detail="the remix has no clips")
-    beats = _beats(job_dir)
+    beats = _beats(job_id)
 
     fd, name = tempfile.mkstemp(prefix="stemdeck-remix-", suffix=f".{ext}")
     os.close(fd)
