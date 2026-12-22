@@ -12,11 +12,18 @@
 // (only the mutes or level change) it is linear, which on the same audio adds
 // back to exactly the original.
 //
+// A second song plays from its own stems, held beside the first one's under
+// names that start with GUEST ("b:vocals"). A segment's `over` says which of them
+// sound and from where, with joins of its own.
+//
 // Graph, per stem:  source -> clip gain (level, fades) -> join gain (crossfade)
 //                   -> run gain (one per play, to stop cleanly) -> stem bus
 //                   (base mix: level, mute, solo) -> master -> destination
 
 import { XFADE_SEC } from "./remixModel.js";
+
+export const GUEST = "b:";
+const isGuest = (name) => name.startsWith(GUEST);
 
 const LOOKAHEAD = 1.5; // seconds scheduled ahead of the clock
 const TICK_MS = 100;
@@ -61,25 +68,44 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
 
   // ─── Loading ───────────────────────────────────────────────
 
-  async function load(stems, onProgress) {
+  /**
+   * Load a song's stems ({ name, url }) in place of whatever that song had:
+   * `prefix` is "" for the first song, GUEST for the second. A stem that fails is
+   * left out; if none load the old ones stay and this returns false. Call it paused.
+   */
+  async function load(stems, onProgress, prefix = "") {
     let done = 0;
+    const loaded = new Map();
     await Promise.all(stems.map(async (s) => {
       try {
         const res = await fetch(s.url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const buf = await ctx.decodeAudioData(await res.arrayBuffer());
-        buffers.set(s.name, buf);
-        const bus = ctx.createGain();
-        bus.connect(master);
-        buses.set(s.name, bus);
-        applyBus(s.name);
+        loaded.set(prefix + s.name, await ctx.decodeAudioData(await res.arrayBuffer()));
       } catch (e) {
-        console.warn(`[remix] could not load ${s.name}:`, e);
+        console.warn(`[remix] could not load ${prefix}${s.name}:`, e);
       } finally {
         onProgress?.(++done, stems.length);
       }
     }));
-    return buffers.size > 0;
+    if (!loaded.size) return false;
+    unload(prefix);
+    for (const [name, buf] of loaded) {
+      buffers.set(name, buf);
+      const bus = ctx.createGain();
+      bus.connect(master);
+      buses.set(name, bus);
+      applyBus(name);
+    }
+    return true;
+  }
+
+  function unload(prefix) {
+    for (const name of [...buffers.keys()]) {
+      if (isGuest(name) !== (prefix === GUEST)) continue;
+      buses.get(name)?.disconnect();
+      buses.delete(name);
+      buffers.delete(name);
+    }
   }
 
   // ─── Base mix ──────────────────────────────────────────────
@@ -151,11 +177,15 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     };
   }
 
-  function schedulePiece(seg, from, to, inKind, outKind) {
+  /**
+   * Start the stems of one song for [from, to) of a segment. `track` is what that
+   * song plays: { srcStart, gain, plays(name) }; the kinds are how it joins.
+   */
+  function scheduleTrack(seg, from, to, track, inKind, outKind) {
     const pre = inKind === "start" ? 0 : H;
     const post = outKind === "end" ? 0 : H;
     let ctxFrom = run.cursorCtx - pre;
-    let srcFrom = seg.srcStart + (from - seg.at) - pre;
+    let srcFrom = track.srcStart + (from - seg.at) - pre;
     let dur = to - from + pre + post;
     // Before the song starts there is nothing to read: start that much later.
     if (srcFrom < 0) { ctxFrom -= srcFrom; dur += srcFrom; srcFrom = 0; }
@@ -164,21 +194,23 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     if (dur <= 0.002) return;
     const ctxTo = ctxFrom + dur;
     const body = to - from;
-    const xfade = Math.min(2 * H, body / 2 + Math.min(pre, post));
+    const xfade = Math.min(2 * H, body / 2 + Math.min(pre, post), dur / 2);
 
     // The clip's own level and fades, as a function of time within the segment.
     const g = (x) => {
-      let v = seg.gain;
+      let v = seg.gain * track.gain;
       if (seg.fadeIn > 0 && x < seg.fadeIn) v *= Math.max(0, x / seg.fadeIn);
       if (seg.fadeOut > 0 && x > seg.len - seg.fadeOut) v *= Math.max(0, (seg.len - x) / seg.fadeOut);
       return v;
     };
-    const x0 = from - seg.at;
     const x1 = to - seg.at;
-    const atX = (x) => run.cursorCtx + (x - x0);
+    const atX = (x) => run.cursorCtx + (x - (from - seg.at));
+    // Where the sound starts within the segment: past `from` when the song itself starts later.
+    const x0 = Math.max(from - seg.at, from - seg.at + ctxFrom - run.cursorCtx);
+    if (x0 >= x1) return;
 
     for (const [name, buf] of buffers) {
-      if (seg.mute.includes(name)) continue;
+      if (!track.plays(name)) continue;
       const out = run.stemGains.get(name);
       if (!out) continue;
       const src = ctx.createBufferSource();
@@ -236,14 +268,28 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
       const to = Math.min(segEnd, limit);
       const atSegStart = Math.abs(run.cursorPos - seg.at) < 1e-9;
 
-      let inKind = "start";
-      if (!run.first) inKind = run.wrapped ? "cut" : atSegStart && seg.xIn ? "cut" : "cont";
-      let outKind;
-      if (loop && Math.abs(to - loop.end) < 1e-9) outKind = "cut";
-      else if (to >= limit - 1e-9) outKind = "end";
-      else outKind = seg.xOut ? "cut" : "cont";
+      // How a song joins at each end of this piece, given where its own cuts are.
+      const inKind = (xIn) => {
+        if (run.first) return "start";
+        return run.wrapped || (atSegStart && xIn) ? "cut" : "cont";
+      };
+      const outKind = (xOut) => {
+        if (loop && Math.abs(to - loop.end) < 1e-9) return "cut";
+        if (to >= limit - 1e-9) return "end";
+        return xOut ? "cut" : "cont";
+      };
 
-      schedulePiece(seg, run.cursorPos, to, inKind, outKind);
+      const own = { srcStart: seg.srcStart, gain: 1, plays: (n) => !isGuest(n) && !seg.mute.includes(n) };
+      scheduleTrack(seg, run.cursorPos, to, own, inKind(seg.xIn), outKind(seg.xOut));
+      if (seg.over) {
+        const { over } = seg;
+        const guest = {
+          srcStart: over.srcStart,
+          gain: over.gain,
+          plays: (n) => isGuest(n) && over.stems.includes(n.slice(GUEST.length)),
+        };
+        scheduleTrack(seg, run.cursorPos, to, guest, inKind(over.xIn), outKind(over.xOut));
+      }
       run.anchors.push({ ctx: run.cursorCtx, pos: run.cursorPos, end: to });
       run.cursorCtx += to - run.cursorPos;
       run.cursorPos = to;
@@ -369,12 +415,13 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
   // ─── Visuals ───────────────────────────────────────────────
 
   /**
-   * Peak envelopes per stem, `rate` points a second: Map<name, Float32Array>.
+   * Peak envelopes per stem of one song (`prefix` as for load), `rate` points a second: Map<name, Float32Array>.
    * Worked through in slices so a long song never blocks the page.
    */
-  async function envelopes(rate = 100) {
+  async function envelopes(rate = 100, prefix = "") {
     const out = new Map();
-    for (const [name, buf] of buffers) {
+    for (const [name, buf] of [...buffers]) {
+      if (isGuest(name) !== (prefix === GUEST)) continue;
       const hop = Math.max(1, Math.round(buf.sampleRate / rate));
       const n = Math.ceil(buf.length / hop);
       const env = new Float32Array(n);
@@ -393,13 +440,14 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
         env[i] = m;
         if (i % 20000 === 19999) await new Promise((r) => setTimeout(r, 0));
       }
-      out.set(name, env);
+      out.set(name.slice(prefix.length), env);
     }
     return out;
   }
 
   return {
     load,
+    unload,
     play,
     pause,
     seek,

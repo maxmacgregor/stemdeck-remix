@@ -14,6 +14,10 @@ length and the same times.
 Stems are decoded and mixed one at a time, so memory holds one stem and the
 result, not every stem at once.
 
+A remix with a second song has a second set of stems, laid under the same clips
+and joined by the same rules, each song judged on its own: where one carries
+straight on and the other jumps, only the one that jumps gets a cut's crossfade.
+
 The studio's EQ and master chain are not applied: a remix has its own base mix
 (a level and a mute per stem), and that is what the page plays.
 """
@@ -24,12 +28,13 @@ import logging
 import math
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from app.core.arrangement import bar_starts, clip_spans
+from app.core.arrangement import clip_spans
 from app.core.config import STEM_NAMES, TIMEOUT_FFMPEG, ffmpeg_executable
 from app.core.stem_files import stem_path
 
@@ -80,12 +85,65 @@ def _clip_envelope(
     return env
 
 
+@dataclass(frozen=True)
+class Deck:
+    """A song to render from: its stems, how to read one, and its bar grid."""
+
+    load_stem: Callable[[str], np.ndarray | None]
+    stems: list[str]
+    starts: list[float]
+
+
+@dataclass(frozen=True)
+class _Piece:
+    """One clip's stretch of one song: where it is read from and laid down."""
+
+    stems: frozenset[str]
+    src: int
+    at: int
+    env: np.ndarray
+
+
+def _add_stems(
+    out: np.ndarray,
+    load_stem: Callable[[str], np.ndarray | None],
+    stems: list[str],
+    mix: dict[str, Any],
+    pieces: list[_Piece],
+) -> None:
+    for name in stems:
+        setting = mix.get(name, {})
+        level = 0.0 if setting.get("mute") else _db_to_gain(setting.get("gain_db", 0.0))
+        if level == 0.0 or not any(name in p.stems for p in pieces):
+            continue
+        audio = load_stem(name)
+        if audio is None or not len(audio):
+            continue
+        n = len(audio)
+        for p in pieces:
+            if name not in p.stems:
+                continue
+            piece = np.zeros((len(p.env), 2), dtype=np.float32)
+            lo, hi = max(0, p.src), min(n, p.src + len(p.env))
+            if hi > lo:
+                piece[lo - p.src : hi - p.src] = audio[lo:hi]
+            out[p.at : p.at + len(piece)] += piece * (p.env * level)[:, None]
+        del audio
+
+
+def over_start(over: dict[str, Any], starts: list[float], bpm: float) -> float:
+    """Where in the second song (seconds) a clip's `over` starts."""
+    bar = max(0, min(len(starts) - 2, int(over["from_bar"])))
+    return starts[bar] + over["skip"] * 60.0 / bpm
+
+
 def render(
     load_stem: Callable[[str], np.ndarray | None],
     stems: list[str],
     starts: list[float],
     remix: dict[str, Any],
     sr: int = SAMPLE_RATE,
+    guest: Deck | None = None,
 ) -> np.ndarray:
     """The remix as float32 stereo, shape (samples, 2).
 
@@ -108,50 +166,65 @@ def render(
     widths = [min(half, lengths[i] // 4, lengths[i + 1] // 4) for i in range(last)]
     cuts = [abs(spans[i][1] - spans[i + 1][0]) > 1e-9 for i in range(last)]
 
+    # The same for the second song: where each clip starts in it, or None.
+    overs: list[float | None] = [None] * len(clips)
+    if guest is not None:
+        job_id = remix["guest"]["job_id"]
+        for i, clip in enumerate(clips):
+            over = clip.get("over")
+            if over and over["job_id"] == job_id:
+                overs[i] = over_start(over, guest.starts, remix["bpm"])
+
+    def over_cut(i: int) -> bool:
+        a, b = overs[i], overs[i + 1]
+        return a is None or b is None or abs(a + spans[i][1] - spans[i][0] - b) > 1e-6
+
     # Lay the clips out once: where each starts in the remix and its envelope.
-    layout = []
+    pieces: list[_Piece] = []
+    over_pieces: list[_Piece] = []
     cursor = 0
+    over_src = 0
     for i, clip in enumerate(clips):
-        a, length = bounds[i][0], lengths[i]
+        length = lengths[i]
         pre = widths[i - 1] if i > 0 else 0
         post = widths[i] if i < last else 0
-        bars = max(1, clip["to_bar"] - clip["from_bar"])
+        bar = length / max(1, clip["to_bar"] - clip["from_bar"])
         env = _clip_envelope(
             clip,
             length,
             pre,
             post,
-            length / bars,
+            bar,
             cut_in=i > 0 and cuts[i - 1],
             cut_out=i < last and cuts[i],
         )
-        layout.append((clip, a, length, pre, post, cursor, env))
+        kept = frozenset(stems) - frozenset(clip["mute"])
+        pieces.append(_Piece(kept, bounds[i][0] - pre, cursor - pre, env))
+        start = overs[i]
+        if start is not None:
+            env = _clip_envelope(
+                clip,
+                length,
+                pre,
+                post,
+                bar,
+                cut_in=i > 0 and over_cut(i - 1),
+                cut_out=i < last and over_cut(i),
+            )
+            env *= _db_to_gain(clip["over"]["gain_db"])
+            # Carrying on, it is read from the very next sample: rounding each
+            # clip's start on its own could slip one, and comb the crossfade.
+            if i == 0 or over_cut(i - 1):
+                over_src = int(round(start * sr))
+            names = frozenset(clip["over"]["stems"])
+            over_pieces.append(_Piece(names, over_src - pre, cursor - pre, env))
+        over_src += length
         cursor += length
     out = np.zeros((cursor, 2), dtype=np.float32)
 
-    mix = remix.get("mix", {})
-    for name in stems:
-        setting = mix.get(name, {})
-        if setting.get("mute"):
-            continue
-        level = _db_to_gain(setting.get("gain_db", 0.0))
-        if level == 0.0:
-            continue
-        audio = load_stem(name)
-        if audio is None or not len(audio):
-            continue
-        n = len(audio)
-        for clip, a, length, pre, post, at, env in layout:
-            if name in clip["mute"]:
-                continue
-            src_a, src_b = a - pre, a + length + post
-            piece = np.zeros((src_b - src_a, 2), dtype=np.float32)
-            lo, hi = max(0, src_a), min(n, src_b)
-            if hi > lo:
-                piece[lo - src_a : hi - src_a] = audio[lo:hi]
-            dst_a = at - pre
-            out[dst_a : dst_a + len(piece)] += piece * (env * level)[:, None]
-        del audio
+    _add_stems(out, load_stem, stems, remix.get("mix", {}), pieces)
+    if guest is not None and over_pieces:
+        _add_stems(out, guest.load_stem, guest.stems, remix["guest"]["mix"], over_pieces)
 
     peak = float(np.abs(out).max()) if len(out) else 0.0
     if peak > 1.0:
@@ -159,7 +232,7 @@ def render(
     return out
 
 
-def decode_stem(path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
+def decode_stem(path: Path, sr: int = SAMPLE_RATE, filters: str = "") -> np.ndarray:
     raw = subprocess.run(  # noqa: S603 -- list args, no shell, trusted ffmpeg
         [
             ffmpeg_executable(),
@@ -170,6 +243,7 @@ def decode_stem(path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
             str(path),
             "-map",
             "0:a:0",
+            *(["-af", filters] if filters else []),
             "-ac",
             "2",
             "-ar",
@@ -192,21 +266,25 @@ def song_stems(stems_dir: Path) -> list[str]:
     return [s for s in STEM_NAMES if stem_path(stems_dir, s).is_file()]
 
 
-def render_job(
-    job_dir: Path, remix: dict[str, Any], beats: Any, duration: float, bpm: Any
-) -> np.ndarray:
-    stems_dir = job_dir / "stems"
-    starts = bar_starts(beats, duration, remix.get("grid"), bpm)
+def original_deck(stems_dir: Path, starts: list[float]) -> Deck:
+    """A song as it is, from its own stem files."""
 
-    def load(name: str) -> np.ndarray | None:
-        path = stem_path(stems_dir, name)
-        return decode_stem(path) if path.is_file() else None
+    def load(name: str) -> np.ndarray:
+        return decode_stem(stem_path(stems_dir, name))
 
-    return render(load, song_stems(stems_dir), starts, remix)
+    return Deck(load, song_stems(stems_dir), starts)
 
 
-def encode(audio: np.ndarray, out_path: Path, fmt: str, sr: int = SAMPLE_RATE) -> None:
-    """Write `audio` to `out_path` as "wav" (16-bit PCM) or "mp3" (320 kbps)."""
+def encode(
+    audio: np.ndarray,
+    out_path: Path,
+    fmt: str,
+    sr: int = SAMPLE_RATE,
+    tags: dict[str, str] | None = None,
+) -> None:
+    """Write `audio` to `out_path` as "wav" (16-bit PCM) or "mp3" (320 kbps).
+    WAV has no place for a tempo or key, so of `tags` it keeps title and artist."""
+    metadata = [arg for k, v in (tags or {}).items() for arg in ("-metadata", f"{k}={v}")]
     codec = (
         ["-c:a", "pcm_s16le", "-f", "wav"]
         if fmt == "wav"
@@ -227,6 +305,7 @@ def encode(audio: np.ndarray, out_path: Path, fmt: str, sr: int = SAMPLE_RATE) -
             "-i",
             "-",
             *codec,
+            *metadata,
             "-y",
             str(out_path),
         ],

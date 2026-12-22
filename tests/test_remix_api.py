@@ -153,6 +153,16 @@ def test_unknown_songs_and_remixes_are_not_found(client, jobs_dir):
     assert client.put(f"/api/jobs/{SONG}/remixes/BAD!", json={}).status_code == 404
 
 
+def _raw_tags(path: Path) -> dict[str, str]:
+    out = subprocess.run(
+        [ffmpeg_executable(), "-v", "error", "-i", str(path), "-f", "ffmetadata", "-"],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    return dict(line.replace("\\", "").split("=", 1) for line in out.splitlines() if "=" in line)
+
+
 def _decode(data: bytes, suffix: str, tmp_path: Path) -> np.ndarray:
     path = tmp_path / f"out{suffix}"
     path.write_bytes(data)
@@ -203,6 +213,18 @@ def test_corrected_beats_are_the_ones_used(client, jobs_dir, tmp_path):
     rid = client.post(f"/api/jobs/{SONG}/remixes", json={"clips": [_clip("a", 0, 1)]}).json()["id"]
     res = client.get(f"/api/jobs/{SONG}/remixes/{rid}/export.wav")
     assert len(_decode(res.content, ".wav", tmp_path)) == pytest.approx(4 * SR, abs=2)
+
+
+def test_an_mp3_carries_its_tempo_and_key(client, jobs_dir, tmp_path):
+    job = _song(jobs_dir)
+    job.key, job.scale = "F#", "Natural Minor"
+    body = {"name": "Edit", "bpm": 126.5, "clips": [_clip("a", 0, 2)]}
+    rid = client.post(f"/api/jobs/{SONG}/remixes", json=body).json()["id"]
+    path = tmp_path / "out.mp3"
+    path.write_bytes(client.get(f"/api/jobs/{SONG}/remixes/{rid}/export.mp3").content)
+    tags = {k.lower(): v for k, v in _raw_tags(path).items()}
+    assert tags["title"] == "My Song - Edit"
+    assert tags["tbpm"] == "126.5" and tags["tkey"] == "F#m"
 
 
 def test_a_song_without_a_beat_grid_still_exports(client, jobs_dir, tmp_path):

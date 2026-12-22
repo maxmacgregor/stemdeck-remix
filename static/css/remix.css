@@ -15,7 +15,8 @@ button { font: inherit; color: inherit; }
 
 .rx {
   display: grid;
-  grid-template-rows: auto auto auto minmax(170px, 1fr) minmax(200px, 34vh);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto auto minmax(150px, 1fr) minmax(170px, 27vh);
   height: 100vh;
   gap: 8px;
   padding: 0 10px 10px;
@@ -139,6 +140,30 @@ button { font: inherit; color: inherit; }
 }
 .rx-src-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--fg); pointer-events: none; }
 
+/* ── Second song ─────────────────────────────────────── */
+.rx-source-panel, .rx-guest { min-height: max-content; }
+.rx-guest-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 22vw; }
+.rx-guest-title:empty { display: none; }
+.rx-guest-tools { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.rx-guest-key { min-width: 74px; text-align: center; color: var(--fg); white-space: nowrap; }
+.rx-guest .rx-src-wave-wrap { height: 52px; }
+.rx-guest .rx-src-chip { cursor: pointer; }
+.rx-guest .rx-src-sel { pointer-events: none; }
+.rx-guest.empty .rx-panel-head { padding-bottom: 8px; }
+.rx-steady-bpm { width: 72px; height: 24px; font-family: var(--font-mono); }
+.rx-picker { width: 560px; max-width: 92vw; }
+.rx-picker .rx-input { width: 100%; }
+.rx-picker-list { display: grid; gap: 4px; max-height: 46vh; overflow: auto; margin: 12px 0; }
+.rx-pick {
+  display: grid; grid-template-columns: 1fr auto; gap: 2px 14px; text-align: left; padding: 8px 10px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-xs); cursor: pointer;
+}
+.rx-pick:hover:not(:disabled), .rx-pick:focus-visible { background: var(--panel-3); border-color: var(--border-strong); outline: none; }
+.rx-pick:disabled { opacity: .45; cursor: default; }
+.rx-pick-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rx-pick-facts { color: var(--fg-2); font-family: var(--font-mono); font-size: 12px; }
+.rx-pick-fit { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+
 /* ── Arrangement ─────────────────────────────────────── */
 .rx-arr-scroll {
   position: relative; flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden;
@@ -152,11 +177,11 @@ button { font: inherit; color: inherit; }
 .rx-tick { position: absolute; bottom: 0; width: 1px; height: 5px; background: var(--border-strong); }
 .rx-tick.major { height: 10px; background: var(--muted-2); }
 .rx-tick.snap { height: 14px; background: var(--accent); opacity: .55; }
-.rx-range {
+.rx-bar-range {
   position: absolute; top: 0; bottom: 0; z-index: 4; pointer-events: none;
   background: rgba(244,183,64,.14); border-left: 2px solid var(--accent); border-right: 2px solid var(--accent);
 }
-.rx-range span {
+.rx-bar-range span {
   position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 4px;
   font-size: 11px; font-weight: 600; white-space: nowrap;
   background: var(--accent); color: #1a1205;
@@ -197,6 +222,7 @@ button { font: inherit; color: inherit; }
   font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 3px; letter-spacing: .02em;
   background: rgba(0,0,0,.55); color: var(--sc); text-decoration: line-through;
 }
+.rx-over-badge { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 3px; background: var(--accent); color: #1a1205; white-space: nowrap; }
 .rx-gain-badge { font-size: 9px; font-family: var(--font-mono); padding: 1px 4px; border-radius: 3px; background: rgba(0,0,0,.55); color: var(--fg-2); }
 .rx-fade { position: absolute; top: 22px; bottom: 0; pointer-events: none; }
 .rx-fade.in { left: 0; background: linear-gradient(to bottom right, rgba(0,0,0,.55) 50%, transparent 50%); }
@@ -273,6 +299,7 @@ input[type="range"] { accent-color: var(--accent); }
 .rx-mix-row { display: grid; grid-template-columns: 74px 26px 26px 1fr 50px; align-items: center; gap: 6px; }
 .rx-mix-name { display: flex; align-items: center; gap: 7px; font-weight: 500; }
 .rx-mix-name::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--sc); }
+.rx-mix-deck { margin: 8px 0 2px; font-size: 11px; color: var(--muted); }
 .rx-ms {
   height: 22px; border-radius: 4px; border: 1px solid var(--border); background: var(--panel-2);
   font-size: 11px; font-weight: 700; cursor: pointer; color: var(--muted);
@@ -311,8 +338,15 @@ input[type="range"] { accent-color: var(--accent); }
 .rx-help dt { font-family: var(--font-mono); font-size: 12px; color: var(--accent); }
 .rx-help dd { margin: 0; color: var(--fg-2); }
 
+/* With both songs open a short window can't hold everything: scroll rather than squash. */
+@media (max-height: 820px) {
+  body { overflow-y: auto; }
+  .rx { height: auto; min-height: 100vh; grid-template-rows: auto auto auto auto minmax(190px, 1fr) minmax(200px, 27vh); }
+}
+
 @media (max-width: 1100px) {
   .rx-hint { display: none; }
   .rx-bottom { grid-template-columns: 1fr 280px; }
   .rx-grid-label, .rx-bpm { display: none; }
+  .rx-guest .rx-panel-head { flex-wrap: wrap; }
 }

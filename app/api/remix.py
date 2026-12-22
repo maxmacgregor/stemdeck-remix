@@ -5,6 +5,8 @@ POST   /api/jobs/{id}/remixes                 make a remix
 PUT    /api/jobs/{id}/remixes/{rid}           replace one (the editor autosaves through this)
 DELETE /api/jobs/{id}/remixes/{rid}
 GET    /api/jobs/{id}/remixes/{rid}/export.{wav,mp3}
+POST   /api/jobs/{id}/steady                  the song's stems at a steady tempo (app/pipeline/steady.py)
+GET    /api/jobs/{id}/steady/{key}/{stem}.flac
 """
 
 from __future__ import annotations
@@ -13,10 +15,12 @@ import asyncio
 import logging
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -24,10 +28,12 @@ from starlette.background import BackgroundTask
 
 from app.api.stems import _read_beat_grid
 from app.core import arrangement
-from app.core.config import JOB_ID_RE, JOBS_DIR
+from app.core.config import JOB_ID_RE, JOBS_DIR, STEM_NAMES
 from app.core.registry import get as registry_get
 from app.core.stem_files import stem_url
-from app.pipeline import remix_render
+from app.pipeline import remix_render, steady
+from app.pipeline.audio_encoders import transpose_export
+from app.pipeline.grid_lock import LockError
 
 logger = logging.getLogger("stemdeck.api.remix")
 
@@ -37,6 +43,14 @@ router = APIRouter()
 class GridBody(BaseModel):
     beats_per_bar: int = Field(default=4, ge=1, le=12)
     downbeat: int = Field(default=0, ge=0, le=11)
+
+
+class OverBody(BaseModel):
+    job_id: str = Field(pattern=r"^[a-f0-9]{12}$")
+    from_bar: int = Field(default=0, ge=0, le=arrangement.MAX_BAR)
+    skip: float = Field(default=0.0, ge=-arrangement.MAX_SKIP_BEATS, le=arrangement.MAX_SKIP_BEATS)
+    stems: list[str] = Field(default_factory=list, max_length=16)
+    gain_db: float = Field(default=0.0, ge=-120, le=24)
 
 
 class ClipBody(BaseModel):
@@ -49,6 +63,7 @@ class ClipBody(BaseModel):
     gain_db: float = Field(default=0.0, ge=-120, le=24)
     fade_in: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
     fade_out: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
+    over: OverBody | None = None
 
 
 class StemMixBody(BaseModel):
@@ -56,11 +71,27 @@ class StemMixBody(BaseModel):
     mute: bool = False
 
 
+class GuestBody(BaseModel):
+    job_id: str = Field(pattern=r"^[a-f0-9]{12}$")
+    grid: GridBody = Field(default_factory=GridBody)
+    semitones: int = Field(default=0, ge=-arrangement.MAX_SEMITONES, le=arrangement.MAX_SEMITONES)
+    mix: dict[str, StemMixBody] = Field(default_factory=dict, max_length=16)
+
+
+class SteadyBody(BaseModel):
+    bpm: float = Field(ge=arrangement.MIN_STEADY_BPM, le=arrangement.MAX_STEADY_BPM)
+    semitones: int = Field(default=0, ge=-arrangement.MAX_SEMITONES, le=arrangement.MAX_SEMITONES)
+
+
 class RemixBody(BaseModel):
     name: str = Field(default="Remix", max_length=200)
     grid: GridBody = Field(default_factory=GridBody)
     clips: list[ClipBody] = Field(default_factory=list, max_length=arrangement.MAX_CLIPS)
     mix: dict[str, StemMixBody] = Field(default_factory=dict, max_length=16)
+    bpm: float | None = Field(
+        default=None, ge=arrangement.MIN_STEADY_BPM, le=arrangement.MAX_STEADY_BPM
+    )
+    guest: GuestBody | None = None
 
 
 def _job_dir(job_id: str) -> tuple[Any, Path]:
@@ -109,6 +140,8 @@ def list_remixes(job_id: str) -> dict:
             "title": job.title,
             "duration": _duration(job, beats),
             "bpm": job.bpm,
+            "key": job.key,
+            "scale": job.scale,
             "sections": job.sections or [],
             "stems": [
                 {"name": name, "url": stem_url(job_id, stems_dir, name)}
@@ -163,6 +196,85 @@ def delete_remix(job_id: str, remix_id: str) -> dict:
     return {"deleted": remix_id}
 
 
+def _prepare(
+    job_id: str, job: Any, job_dir: Path, bpm: float, semitones: int = 0
+) -> tuple[Path, dict[str, Any]]:
+    """The song at a steady tempo, or a 422 saying why it can't be. Blocking."""
+    if semitones and transpose_export() is not True:
+        raise HTTPException(
+            status_code=422, detail="this ffmpeg build cannot change key (no rubberband filter)"
+        )
+    beats = _beats(job_id)
+    try:
+        return steady.prepare(
+            job_dir, beats.get("beats"), _duration(job, beats), job.bpm, bpm, semitones
+        )
+    except LockError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/{job_id}/steady")
+def make_steady(job_id: str, body: SteadyBody) -> dict:
+    job, job_dir = _job_dir(job_id)
+    try:
+        folder, manifest = _prepare(job_id, job, job_dir, body.bpm, body.semitones)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.exception("failed to set the tempo of %s", job_id)
+        raise HTTPException(status_code=500, detail="failed to set the song's tempo") from exc
+    base = f"/api/jobs/{job_id}/steady/{folder.name}"
+    return {
+        **manifest,
+        "stems": [{"name": n, "url": f"{base}/{n}.flac"} for n in manifest["stems"]],
+    }
+
+
+@router.get("/{job_id}/steady/{key}/{name}.flac")
+def get_steady_stem(job_id: str, key: str, name: str) -> FileResponse:
+    _, job_dir = _job_dir(job_id)
+    path = job_dir / steady.STEADY_DIR / key / f"{name}.flac"
+    if not steady.KEY_RE.match(key) or name not in STEM_NAMES or not path.is_file():
+        raise HTTPException(status_code=404, detail="stem not found")
+    return FileResponse(path, media_type="audio/flac")
+
+
+def _render(job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]) -> np.ndarray:
+    """The remix as audio. Blocking."""
+    bpm, guest = remix["bpm"], remix["guest"]
+    if bpm is None:
+        beats = _beats(job_id)
+        starts = arrangement.bar_starts(
+            beats.get("beats"), _duration(job, beats), remix["grid"], job.bpm
+        )
+        host = remix_render.original_deck(job_dir / "stems", starts)
+    else:
+        host = steady.deck(*_prepare(job_id, job, job_dir, bpm), remix["grid"])
+    second = None
+    if guest is not None:
+        try:
+            guest_job, guest_dir = _job_dir(guest["job_id"])
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=409, detail="the second song is no longer in the library"
+            ) from exc
+        prepared = _prepare(guest["job_id"], guest_job, guest_dir, bpm, guest["semitones"])
+        second = steady.deck(*prepared, guest["grid"])
+    return remix_render.render(host.load_stem, host.stems, host.starts, remix, guest=second)
+
+
+def _tags(job: Any, remix: dict[str, Any]) -> dict[str, str]:
+    """What DJ software reads off the file: who, what, the tempo and the key.
+    The second song is moved to the first one's key, so that is the key."""
+    tags = {"title": " - ".join(p for p in (job.title, remix["name"]) if p)}
+    if artist := (job.audio_tags or {}).get("artist"):
+        tags["artist"] = artist
+    if bpm := remix["bpm"] or job.bpm:
+        tags["TBPM"] = f"{bpm:g}"
+    if job.key:
+        # ID3's own spelling: "Am", "F#".
+        tags["TKEY"] = job.key + ("m" if "minor" in (job.scale or "").lower() else "")
+    return tags
+
+
 _UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
@@ -185,20 +297,20 @@ async def export_remix(job_id: str, remix_id: str, ext: Literal["wav", "mp3"]) -
         raise HTTPException(status_code=404, detail="remix not found")
     if not remix["clips"]:
         raise HTTPException(status_code=422, detail="the remix has no clips")
-    beats = _beats(job_id)
 
     fd, name = tempfile.mkstemp(prefix="stemdeck-remix-", suffix=f".{ext}")
     os.close(fd)
     out = Path(name)
 
     def work() -> None:
-        audio = remix_render.render_job(
-            job_dir, remix, beats.get("beats"), _duration(job, beats), job.bpm
-        )
-        remix_render.encode(audio, out, ext)
+        audio = _render(job_id, job, job_dir, remix)
+        remix_render.encode(audio, out, ext, tags=_tags(job, remix))
 
     try:
         await asyncio.to_thread(work)
+    except HTTPException:
+        out.unlink(missing_ok=True)
+        raise
     except Exception as exc:
         out.unlink(missing_ok=True)
         logger.exception("failed to render remix %s of %s", remix_id, job_id)

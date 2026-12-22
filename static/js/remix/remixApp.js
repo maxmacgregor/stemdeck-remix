@@ -7,16 +7,18 @@
 // is heard at once (remixPlayer swaps its timeline mid-play), and is saved to the
 // server a moment later (PUT /api/jobs/{id}/remixes/{rid}).
 //
-// The data and the edits are remixModel.js, the sound is remixPlayer.js; this
-// file is the page.
+// The data and the edits are remixModel.js, the sound is remixPlayer.js, the
+// second song's panel is secondSong.js; this file is the page.
 
 import {
   barAt,
   barCount,
   barStarts,
   barsLabel,
+  beatCounter,
   clampBars,
   cleanGrid,
+  clearOver,
   cloneClips,
   clipsFromSections,
   colorForSection,
@@ -25,26 +27,32 @@ import {
   fmtTime,
   insertClips,
   itemAt,
+  keyShift,
+  layOver,
   layout,
   makeClip,
   moveClips,
   nearestBar,
   nearestLine,
   nudgeClips,
+  partStems,
   remixBarLines,
   removeClips,
   sectionBars,
   sectionNames,
   segments,
+  shiftOver,
   snapLines,
   snapTrim,
   splitClip,
   splitClipsInHalf,
   splitRange,
   STEM_ORDER,
+  steadyStarts,
   updateClip,
 } from "./remixModel.js";
-import { createRemixPlayer } from "./remixPlayer.js";
+import { createRemixPlayer, GUEST } from "./remixPlayer.js";
+import { createSecondSong } from "./secondSong.js";
 
 const STEM_COLORS = {
   vocals: "#ef4444", drums: "#f97316", bass: "#eab308",
@@ -67,6 +75,7 @@ const el = {
   play: $("rxPlay"), toStart: $("rxToStart"), time: $("rxTime"), total: $("rxTotal"), loop: $("rxLoop"),
   undo: $("rxUndo"), redo: $("rxRedo"), bpb: $("rxBpb"), downPrev: $("rxDownPrev"), downNext: $("rxDownNext"),
   downbeat: $("rxDownbeat"), bpm: $("rxBpm"), zoomIn: $("rxZoomIn"), zoomOut: $("rxZoomOut"), zoomFit: $("rxZoomFit"),
+  steady: $("rxSteady"), steadyBpm: $("rxSteadyBpm"),
   helpBtn: $("rxHelpBtn"), help: $("rxHelp"), snap: $("rxSnap"), range: $("rxRange"), rangeLabel: $("rxRangeLabel"),
   srcSections: $("rxSrcSections"), srcWrap: $("rxSrcWaveWrap"), srcWave: $("rxSrcWave"),
   srcSel: $("rxSrcSel"), srcSelLabel: $("rxSrcSelLabel"), srcPlayhead: $("rxSrcPlayhead"), srcAdd: $("rxSrcAdd"),
@@ -81,9 +90,14 @@ const S = {
   song: null,
   beats: [],
   remixes: [],
-  current: null, // { id, name, grid, clips, mix }
-  history: createHistory({ clips: [], grid: cleanGrid(null) }),
-  starts: [0, 0],
+  current: null, // { id, name, mix, guestMix } and what undo covers: { clips, grid, bpm, guest }
+  history: createHistory(null),
+  steady: null, // where the beats are in the stems loaded, when they are at a steady tempo
+  hostDeck: null, // which of the song's stems are loaded: "original" or a tempo
+  guest: null, // the second song as loaded: { deck, jobId, song, steady, starts, songStarts, envs, envMax }
+  guestMissing: null, // why the second song could not be loaded
+  songStarts: [0, 0], // bar lines in the original recording, where the sections are
+  starts: [0, 0], // bar lines in the stems being played
   lay: { items: [], total: 0 },
   segs: [],
   rbars: { times: [0], firsts: [] }, // the remix's bar lines (remixBarLines)
@@ -94,7 +108,7 @@ const S = {
   clipboard: [],
   pps: 10,
   fitted: true,
-  mode: "remix", // or "source" while auditioning the original
+  mode: "remix", // or "source" / "guest" while listening to either song on its own
   remixPos: 0,
   loopOn: false,
   srcSel: null, // [fromBar, toBar]
@@ -105,6 +119,7 @@ const S = {
 };
 
 let player = null;
+let secondSong = null;
 
 // ─── Small helpers ───────────────────────────────────────────
 
@@ -138,16 +153,27 @@ async function api(path, opts = {}) {
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}));
-    throw new Error(detail?.detail ? JSON.stringify(detail.detail) : `HTTP ${res.status}`);
+    const why = detail?.detail;
+    throw new Error(typeof why === "string" ? why : why ? JSON.stringify(why) : `HTTP ${res.status}`);
   }
   return res.status === 204 ? null : res.json();
 }
 
 const songDuration = () => S.song?.duration || player?.bufferDuration() || 0;
 const songStems = () => (S.song?.stems || []).map((s) => s.name).filter((n) => STEM_ORDER.includes(n));
+const guestStems = () => (S.guest?.steady.stems || []).map((s) => s.name);
 const selectedIds = () => S.current.clips.filter((c) => S.selected.has(c.id)).map((c) => c.id);
 const clipById = (id) => S.current.clips.find((c) => c.id === id);
 const itemById = (id) => S.lay.items.find((it) => it.clip.id === id);
+
+/** Beats between two bars of the original, for keeping the second song in place. */
+const beatsBetween = (from, to) => beatCounter(S.starts, S.current.bpm)(from, to);
+
+/** What undo covers. */
+const editState = () => {
+  const { clips, grid, bpm, guest } = S.current;
+  return { clips, grid, bpm, guest };
+};
 
 function srcBarsText(a, b) {
   return b - a === 1 ? `Bar ${b}` : `Bars ${a + 1}–${b}`;
@@ -156,8 +182,15 @@ function srcBarsText(a, b) {
 // ─── State changes ───────────────────────────────────────────
 
 function recompute() {
-  S.starts = barStarts(S.beats, songDuration(), S.current.grid, S.song?.bpm);
-  S.lay = layout(S.current.clips, S.starts);
+  const { grid, bpm, guest } = S.current;
+  S.songStarts = barStarts(S.beats, songDuration(), grid, S.song?.bpm);
+  S.starts = S.steady ? steadyStarts(S.steady, grid) : S.songStarts;
+  if (S.guest && guest) {
+    const { song, steady } = S.guest;
+    S.guest.songStarts = barStarts(song.beats, song.duration, guest.grid, song.bpm);
+    S.guest.starts = steadyStarts(steady, guest.grid);
+  }
+  S.lay = layout(S.current.clips, S.starts, S.guest && { jobId: S.guest.jobId, starts: S.guest.starts, bpm });
   S.segs = segments(S.lay);
   S.rbars = remixBarLines(S.lay, S.starts);
   if (S.range && S.range[1] > S.rbars.times.length - 1) S.range = null;
@@ -171,14 +204,13 @@ function arrSnapLines() {
 
 /** Bars of the original the pointer snaps to: every `snap` bars from each section's start. */
 function srcSnapLines() {
-  return snapLines(clipsFromSections(S.song?.sections, S.starts).map((c) => [c.from_bar, c.to_bar]), S.snap);
+  return snapLines(clipsFromSections(S.song?.sections, S.songStarts).map((c) => [c.from_bar, c.to_bar]), S.snap);
 }
 
 /** Show a state without an undo step (a drag in progress). */
 function preview(state) {
-  S.current.clips = state.clips;
-  S.current.grid = state.grid;
-  const ids = new Set(state.clips.map((c) => c.id));
+  Object.assign(S.current, state);
+  const ids = new Set(S.current.clips.map((c) => c.id));
   for (const id of [...S.selected]) if (!ids.has(id)) S.selected.delete(id);
   recompute();
   renderAll();
@@ -187,24 +219,137 @@ function preview(state) {
 
 /** Make an edit: an undo step, heard at once, saved shortly. */
 function commit(patch, { select } = {}) {
-  const next = {
-    clips: patch.clips ?? S.current.clips,
-    grid: patch.grid ?? S.current.grid,
-  };
+  const next = { ...editState(), ...patch };
   S.history.push(next);
   if (select) { S.selected = new Set(select); S.anchor = select[select.length - 1] ?? null; S.range = null; }
   preview(next);
   scheduleSave();
 }
 
-function undo() {
-  const prev = S.history.undo();
-  if (prev) { preview(prev); scheduleSave(); } else toast("Nothing to undo");
+/** Show a state from the undo history, and save it. */
+function restore(state) {
+  preview(state);
+  renderSource();
+  renderMixer();
+  scheduleSave();
 }
 
-function redo() {
+async function undo() {
+  const prev = S.history.undo();
+  if (!prev) { toast("Nothing to undo"); return; }
+  if (await loadFor(prev)) restore(prev); else S.history.redo();
+}
+
+async function redo() {
   const next = S.history.redo();
-  if (next) { preview(next); scheduleSave(); }
+  if (!next) return;
+  if (await loadFor(next)) restore(next); else S.history.undo();
+}
+
+// ─── Which stems are loaded: tempo and second song ───────────
+
+async function loadHost(bpm, say) {
+  const deck = bpm ? String(bpm) : "original";
+  if (S.hostDeck === deck) return;
+  let { stems } = S.song;
+  let steady = null;
+  if (bpm) {
+    say(`Setting the song to ${bpm} BPM…`);
+    steady = await api(`/api/jobs/${S.jobId}/steady`, { method: "POST", body: JSON.stringify({ bpm }) });
+    ({ stems } = steady);
+  }
+  const ok = await player.load(stems, (done, all) => say(`Loading stems… ${done} / ${all}`));
+  if (!ok) throw new Error("The stems could not be loaded.");
+  S.hostDeck = deck;
+  S.steady = steady;
+  S.envs = null;
+  drawEnvelopes("");
+}
+
+async function loadGuest(bpm, guest, say) {
+  if (!guest) {
+    player.unload(GUEST);
+    S.guest = null;
+    return;
+  }
+  const deck = [guest.job_id, bpm, guest.semitones].join();
+  if (S.guest?.deck === deck) return;
+  say("Matching the second song's tempo and key…");
+  const base = `/api/jobs/${guest.job_id}`;
+  const song = S.guest?.jobId === guest.job_id ? S.guest.song : (await api(`${base}/remixes`)).song;
+  const steady = await api(`${base}/steady`, { method: "POST", body: JSON.stringify({ bpm, semitones: guest.semitones }) });
+  const ok = await player.load(steady.stems, (done, all) => say(`Loading the second song… ${done} / ${all}`), GUEST);
+  if (!ok) throw new Error("Its stems could not be loaded.");
+  S.guest = { deck, jobId: guest.job_id, song, steady, starts: [0, 0], songStarts: [0, 0], envs: null, envMax: 1 };
+  drawEnvelopes(GUEST);
+}
+
+/** Run `work` with the page covered and nothing playing. `say` changes what the cover reads. */
+async function busy(work) {
+  const say = (text) => { el.loadingText.textContent = text; };
+  toRemixMode();
+  player.pause();
+  updatePlayButton();
+  el.loading.classList.remove("hidden");
+  try {
+    return await work(say);
+  } finally {
+    el.loading.classList.add("hidden");
+  }
+}
+
+/** Load the stems `state` plays from. On failure says why, puts back what was loaded, and returns false. */
+async function loadFor({ bpm, guest }) {
+  const now = editState();
+  if (bpm === now.bpm && guest?.job_id === now.guest?.job_id && guest?.semitones === now.guest?.semitones) return true;
+  const load = (state) => busy(async (say) => {
+    await loadHost(state.bpm, say);
+    await loadGuest(state.bpm, state.guest, say);
+  });
+  try {
+    await load({ bpm, guest });
+    S.guestMissing = null;
+    return true;
+  } catch (e) {
+    toast(e.message, { error: true, ms: 6000 });
+    await load(now).catch((err) => console.warn("[remix] could not go back to the last stems:", err));
+    return false;
+  } finally {
+    applyMix();
+  }
+}
+
+/** An edit that needs other stems first: a tempo, or the second song. */
+async function commitDecks(patch) {
+  if (!await loadFor({ ...editState(), ...patch })) { renderAll(); return false; }
+  commit(patch);
+  S.fitted = true;
+  fitZoom();
+  renderAll();
+  renderSource();
+  renderMixer();
+  return true;
+}
+
+/** Peaks for drawing, once the page is usable. */
+async function drawEnvelopes(prefix) {
+  const deck = () => (prefix === GUEST ? S.guest?.deck : S.hostDeck);
+  const wanted = deck();
+  const envs = await player.envelopes(ENV_RATE, prefix);
+  if (deck() !== wanted || !envs.size) return;
+  let max = 0;
+  const len = Math.max(...[...envs.values()].map((e) => e.length));
+  for (let i = 0; i < len; i++) {
+    let sum = 0;
+    for (const e of envs.values()) sum += e[i] || 0;
+    if (sum > max) max = sum;
+  }
+  if (prefix === GUEST) Object.assign(S.guest, { envs, envMax: max || 1 });
+  else { S.envs = envs; S.envMax = max || 1; }
+  if (!S.current) return;
+  renderSource();
+  renderArrangement();
+  secondSong.render();
 }
 
 function pushTimeline() {
@@ -227,7 +372,8 @@ function setSave(text, error = false) {
 }
 
 function remixBody(r = S.current) {
-  return JSON.stringify({ name: r.name, grid: r.grid, clips: r.clips, mix: r.mix });
+  const guest = r.guest && { ...r.guest, mix: r.guestMix };
+  return JSON.stringify({ name: r.name, grid: r.grid, clips: r.clips, mix: r.mix, bpm: r.bpm, guest });
 }
 
 function scheduleSave() {
@@ -263,16 +409,21 @@ function flushSave({ keepalive = false } = {}) {
 
 function lastKey() { return `stemdeck.remix.last.${S.jobId}`; }
 
-function openRemix(remix) {
+async function openRemix(remix) {
+  const { mix: guestMix, ...guest } = remix.guest || {};
   S.current = {
     id: remix.id,
     name: remix.name,
     grid: cleanGrid(remix.grid),
     clips: remix.clips.map((c) => ({ ...c, mute: [...(c.mute || [])] })),
-    mix: JSON.parse(JSON.stringify(remix.mix || {})),
+    mix: structuredClone(remix.mix || {}),
+    bpm: remix.bpm ?? null,
+    guest: remix.guest ? structuredClone(guest) : null,
+    guestMix: structuredClone(guestMix || {}),
   };
   try { localStorage.setItem(lastKey(), remix.id); } catch { /* private mode */ }
-  S.history.reset({ clips: S.current.clips, grid: S.current.grid });
+  S.history.reset(editState());
+  await openDecks();
   S.selected = new Set();
   S.anchor = null;
   S.srcSel = null;
@@ -294,6 +445,30 @@ function openRemix(remix) {
   setSave("");
 }
 
+/** Load what the remix just opened plays from. What can't be loaded is said, never dropped from the remix. */
+async function openDecks() {
+  const { bpm, guest } = S.current;
+  S.guestMissing = null;
+  await busy(async (say) => {
+    try {
+      await loadHost(bpm, say);
+    } catch (e) {
+      if (!bpm) throw e;
+      toast(`${e.message}. Playing at the song's own tempo.`, { error: true, ms: 6000 });
+      await loadHost(null, say);
+      await loadGuest(null, null, say);
+      S.guestMissing = guest && "the first song is not at a steady tempo";
+      return;
+    }
+    try {
+      await loadGuest(bpm, guest, say);
+    } catch (e) {
+      S.guestMissing = e.message;
+      await loadGuest(null, null, say);
+    }
+  });
+}
+
 function renderRemixList() {
   el.remixSelect.innerHTML = S.remixes
     .map((r) => `<option value="${esc(r.id)}"${r.id === S.current?.id ? " selected" : ""}>${esc(r.id === S.current?.id ? S.current.name : r.name)}</option>`)
@@ -305,8 +480,8 @@ function defaultStarts() {
   return barStarts(S.beats, songDuration(), null, S.song?.bpm);
 }
 
-async function newRemix({ name, grid, clips, mix } = {}) {
-  await flushSave();
+async function newRemix({ name, grid, clips, mix, bpm, guest } = {}) {
+  if (S.remixes.some((r) => r.id === S.current?.id)) await flushSave();
   const g = cleanGrid(grid ?? null);
   const starts = barStarts(S.beats, songDuration(), g, S.song?.bpm);
   const n = S.remixes.length + 1;
@@ -317,10 +492,12 @@ async function newRemix({ name, grid, clips, mix } = {}) {
       grid: g,
       clips: clips || clipsFromSections(S.song.sections, starts),
       mix: mix || {},
+      bpm: bpm ?? null,
+      guest: guest ?? null,
     }),
   });
   S.remixes.push(made);
-  openRemix(made);
+  await openRemix(made);
   return made;
 }
 
@@ -337,6 +514,7 @@ async function deleteRemix() {
   disarmDelete();
   clearTimeout(saveTimer);
   const { id, name } = S.current;
+  player.pause();
   try {
     await saveChain;
     await api(`/api/jobs/${S.jobId}/remixes/${id}`, { method: "DELETE" });
@@ -345,9 +523,8 @@ async function deleteRemix() {
     return;
   }
   S.remixes = S.remixes.filter((r) => r.id !== id);
-  S.current = null;
   toast(`Deleted “${name}”`);
-  if (S.remixes.length) openRemix(S.remixes[0]);
+  if (S.remixes.length) await openRemix(S.remixes[0]);
   else await newRemix({ name: "Remix 1" });
 }
 
@@ -359,38 +536,53 @@ function disarmDelete() {
 
 // ─── Modes: the remix, or auditioning the original ───────────
 
-function sourceSegments() {
-  const d = songDuration();
-  return [{ at: 0, len: d, srcStart: 0, mute: [], gain: 1, fadeIn: 0, fadeOut: 0, xIn: false, xOut: false }];
+const listening = () => S.mode !== "remix";
+
+/** The start and length, in its stems' time, of the song being listened to on its own. */
+function songView(starts = S.mode === "guest" ? S.guest.starts : S.starts) {
+  return { from: starts[0], span: starts[starts.length - 1] - starts[0] };
 }
 
-function audition(from, to) {
+/** Listen to a song on its own: `mode` is "source" (the original) or "guest" (the second song). */
+function audition(from, to, mode = "source") {
   if (!player) return;
-  if (S.mode === "remix") S.remixPos = player.position();
-  S.mode = "source";
+  if (!listening()) S.remixPos = player.position();
+  hideSongPlayheads();
+  S.mode = mode;
+  const view = songView();
+  const seg = { at: 0, len: view.span, srcStart: view.from, mute: [], gain: 1, fadeIn: 0, fadeOut: 0, xIn: false, xOut: false, over: null };
+  if (mode === "guest") {
+    seg.mute = STEM_ORDER;
+    seg.over = { srcStart: view.from, stems: STEM_ORDER, gain: 1, xIn: false, xOut: false };
+  }
   player.setLoop(null);
-  player.setStopAt(to);
-  player.setTimeline(sourceSegments(), songDuration(), { keepPosition: false });
-  player.play(from);
-  el.srcPlayhead.classList.remove("hidden");
+  player.setStopAt(to - view.from);
+  player.setTimeline([seg], view.span, { keepPosition: false });
+  player.play(from - view.from);
+  if (mode === "source") el.srcPlayhead.classList.remove("hidden");
   updatePlayButton();
 }
 
+function hideSongPlayheads() {
+  el.srcPlayhead.classList.add("hidden");
+  secondSong.showPlayhead(null);
+}
+
 function toRemixMode() {
-  if (S.mode !== "source" || !player) { S.mode = "remix"; return; }
+  if (!listening() || !player) { S.mode = "remix"; return; }
   player.pause();
   S.mode = "remix";
   player.setStopAt(null);
   player.setTimeline(S.segs, S.lay.total, { keepPosition: false });
   player.seek(Math.min(S.remixPos, S.lay.total));
   applyLoop();
-  el.srcPlayhead.classList.add("hidden");
+  hideSongPlayheads();
   updatePlayButton();
 }
 
 function togglePlay() {
   if (!player) return;
-  if (S.mode === "source") {
+  if (listening()) {
     if (player.isPlaying()) { player.pause(); updatePlayButton(); return; }
     toRemixMode();
   }
@@ -413,9 +605,10 @@ function seekRemix(t) {
 }
 
 function onTime(t) {
-  if (S.mode === "source") {
-    const d = songDuration();
-    el.srcPlayhead.style.left = `${(t / Math.max(1e-6, d)) * 100}%`;
+  if (listening()) {
+    const { from, span } = songView();
+    if (S.mode === "guest") secondSong.showPlayhead(from + t);
+    else el.srcPlayhead.style.left = `${(t / Math.max(1e-6, span)) * 100}%`;
     el.time.textContent = fmtTime(t);
     return;
   }
@@ -424,13 +617,13 @@ function onTime(t) {
 }
 
 function onEnded() {
-  if (S.mode === "source") {
+  if (listening()) {
     S.mode = "remix";
     player.setStopAt(null);
     player.setTimeline(S.segs, S.lay.total, { keepPosition: false });
     player.seek(S.remixPos);
     applyLoop();
-    el.srcPlayhead.classList.add("hidden");
+    hideSongPlayheads();
   }
   updatePlayButton();
 }
@@ -510,6 +703,7 @@ function renderAll() {
   renderInspector();
   updateHistoryButtons();
   renderGrid();
+  secondSong.render();
   if (S.mode === "remix") updatePlayhead(player?.position() ?? S.remixPos);
 }
 
@@ -559,6 +753,15 @@ function renderArrangement() {
   applyLoop();
 }
 
+/** What a clip plays from the second song, as a badge: "2: VOCALS". */
+function overText(stems) {
+  const available = guestStems();
+  const same = (part) => partStems(part, available).join() === stems.filter((x) => available.includes(x)).join();
+  const what = same("vocals") ? "VOCALS" : same("instrumental") ? "INSTRUMENTAL" : same("all") ? "ALL"
+    : stems.map((x) => STEM_LABELS[x].slice(0, 3).toUpperCase()).join(" ");
+  return `2: ${what}`;
+}
+
 function clipEl(it) {
   const { clip } = it;
   const w = Math.max(3, it.len * S.pps - 2);
@@ -571,6 +774,8 @@ function clipEl(it) {
   const badges = (clip.mute || [])
     .map((s) => `<span class="rx-mute-badge" style="--sc:${STEM_COLORS[s]}">${esc((STEM_LABELS[s] || s).slice(0, 3).toUpperCase())}</span>`)
     .join("");
+  const over = it.over
+    ? `<span class="rx-over-badge" title="From ${esc(S.guest.song.title || "the second song")}">${esc(overText(it.over.stems))}</span>` : "";
   const gain = clip.gain_db ? `<span class="rx-gain-badge">${clip.gain_db > 0 ? "+" : ""}${clip.gain_db} dB</span>` : "";
   const barPx = (it.len / Math.max(1, bars)) * S.pps;
   const fades = (clip.fade_in ? `<div class="rx-fade in" style="width:${(clip.fade_in * barPx).toFixed(1)}px"></div>` : "")
@@ -579,7 +784,7 @@ function clipEl(it) {
     <div class="rx-clip-head"><span class="rx-clip-label">${esc(clip.label)}</span>${w > 90 ? `<span class="rx-clip-bars">${it.fromBar + 1}–${it.toBar}</span>` : ""}</div>
     <canvas class="rx-clip-wave"></canvas>
     ${fades}
-    <div class="rx-clip-foot">${badges}${gain}</div>
+    <div class="rx-clip-foot">${over}${badges}${gain}</div>
     ${w > 22 ? '<div class="rx-handle l" data-edge="l"></div><div class="rx-handle r" data-edge="r"></div>' : ""}`;
   return d;
 }
@@ -629,18 +834,31 @@ function drawClipWave(canvas) {
     const h = Math.max(1, peak * scale);
     g.fillRect(x, mid - h, bar, h * 2);
   }
+  if (!it.over || !S.guest?.envs) return;
+  // What the second song adds, over the top.
+  const added = it.over.stems.filter((name) => !S.current.guestMix[name]?.mute)
+    .map((name) => S.guest.envs.get(name)).filter(Boolean);
+  g.fillStyle = "rgba(244,183,64,.8)";
+  for (let x = 0; x < cssW; x += bar + 1) {
+    const i0 = Math.floor((it.over.srcStart + x * secPerPx) * ENV_RATE);
+    const i1 = Math.max(i0 + 1, i0 + Math.ceil((bar + 1) * secPerPx * ENV_RATE));
+    let peak = 0;
+    for (let i = i0; i < i1; i++) peak = Math.max(peak, added.reduce((sum, e) => sum + (e[i] || 0), 0));
+    const h = (peak * (cssH / 2 - 3)) / S.guest.envMax;
+    if (h > 0.5) g.fillRect(x, mid - h, bar, h * 2);
+  }
 }
 
 // ─── Rendering: the original song ────────────────────────────
 
 function renderSource() {
-  const d = songDuration();
+  const { from, span: d } = songView(S.starts);
   if (!d) return;
   const w = el.srcWrap.clientWidth;
   const sections = sectionNames(S.song.sections || []);
   el.srcSections.innerHTML = sections.map((s, i) => {
-    const [a, b] = sectionBars(s, S.starts);
-    const left = (S.starts[a] / d) * 100;
+    const [a, b] = sectionBars(s, S.songStarts);
+    const left = ((S.starts[a] - from) / d) * 100;
     const width = ((S.starts[b] - S.starts[a]) / d) * 100;
     return `<div class="rx-src-chip" data-i="${i}" style="left:${left}%;width:calc(${width}% - 2px);--sc:${colorForSection(s)}" title="${esc(s.label)} · ${srcBarsText(a, b)}. Drag into the arrangement, click to listen, double-click to add to the end.">${esc(s.label)}</div>`;
   }).join("");
@@ -659,7 +877,7 @@ function renderSource() {
   const labelStep = [1, 2, 4, 8, 16, 32, 64].find((s) => s * avgPx >= 30) || 128;
   g.font = "10px 'JetBrains Mono', monospace";
   for (let k = 0; k < n; k++) {
-    const x = Math.round((S.starts[k] / d) * w) + 0.5;
+    const x = Math.round(((S.starts[k] - from) / d) * w) + 0.5;
     const strong = k % 4 === 0;
     if (!strong && avgPx < 5) continue;
     g.fillStyle = strong ? "rgba(148,163,184,.22)" : "rgba(148,163,184,.08)";
@@ -676,8 +894,8 @@ function renderSource() {
     const scale = (h / 2 - 8) / S.envMax;
     g.fillStyle = "rgba(232,236,240,.55)";
     for (let x = 0; x < w; x += 2) {
-      const i0 = Math.floor((x / w) * d * ENV_RATE);
-      const i1 = Math.max(i0 + 1, Math.floor(((x + 2) / w) * d * ENV_RATE));
+      const i0 = Math.floor((from + (x / w) * d) * ENV_RATE);
+      const i1 = Math.max(i0 + 1, Math.floor((from + ((x + 2) / w) * d) * ENV_RATE));
       let peak = 0;
       for (let i = i0; i < i1; i++) {
         let sum = 0;
@@ -692,7 +910,7 @@ function renderSource() {
 }
 
 function renderSourceSel() {
-  const d = songDuration();
+  const { from, span: d } = songView(S.starts);
   if (!S.srcSel || !d) {
     el.srcSel.classList.add("hidden");
     el.srcAdd.classList.add("hidden");
@@ -701,7 +919,7 @@ function renderSourceSel() {
   const [a, b] = S.srcSel;
   el.srcSel.classList.remove("hidden");
   el.srcAdd.classList.remove("hidden");
-  el.srcSel.style.left = `${(S.starts[a] / d) * 100}%`;
+  el.srcSel.style.left = `${((S.starts[a] - from) / d) * 100}%`;
   el.srcSel.style.width = `${((S.starts[b] - S.starts[a]) / d) * 100}%`;
   el.srcSelLabel.textContent = `${srcBarsText(a, b)} · ${barsLabel(b - a)}`;
 }
@@ -716,18 +934,31 @@ function renderGrid() {
     .map((v) => `<option value="${v}"${v === bpb ? " selected" : ""}>${v}/4</option>`).join("");
   el.downbeat.textContent = String(downbeat + 1);
   el.downbeat.title = `Bar 1 starts on beat ${downbeat + 1} of the beat grid`;
+  const { bpm, guest } = S.current;
+  el.steady.checked = bpm != null;
+  el.steady.disabled = !!guest;
+  el.steady.title = guest ? "Two songs need a steady tempo to stay in time" : "";
+  el.steadyBpm.classList.toggle("hidden", bpm == null);
+  if (bpm != null) el.steadyBpm.value = String(bpm);
 }
 
-function bpmText() {
+/** The song's own tempo, unrounded, from its beats. */
+function songTempo() {
   const b = S.beats;
   if (b.length > 8) {
     const gaps = [];
     for (let i = 1; i < b.length; i++) gaps.push(b[i] - b[i - 1]);
     gaps.sort((x, y) => x - y);
     const med = gaps[gaps.length >> 1];
-    if (med > 0) return `${Math.round(60 / med)} BPM`;
+    if (med > 0) return 60 / med;
   }
-  return S.song?.bpm ? `${S.song.bpm} BPM` : "";
+  return S.song?.bpm || 120;
+}
+
+const bpmText = () => `${Math.round(songTempo())} BPM`;
+
+async function setTempo(bpm) {
+  if (bpm !== S.current.bpm) await commitDecks({ bpm });
 }
 
 function setGrid(patch) {
@@ -746,6 +977,21 @@ function stemToggles(clips) {
     const mixed = muted > 0 && muted < clips.length;
     return `<button type="button" class="rx-stem-toggle${mixed ? " mixed" : ""}" data-stem="${s}" aria-pressed="${pressed}" style="--sc:${STEM_COLORS[s]}" title="${pressed ? "Mute" : "Unmute"} ${STEM_LABELS[s]} in ${clips.length > 1 ? "these clips" : "this clip"}">${STEM_LABELS[s]}</button>`;
   }).join("");
+}
+
+/** The second song's part in one clip. */
+function overRow(c, it) {
+  const bar = barAt(S.guest.starts, it.over.srcStart + 1e-6) + 1;
+  const toggles = guestStems().map((s) => {
+    const on = c.over.stems.includes(s);
+    return `<button type="button" class="rx-stem-toggle" data-over-stem="${s}" aria-pressed="${on}" style="--sc:${STEM_COLORS[s]}" title="${on ? "Mute" : "Play"} the second song's ${STEM_LABELS[s]} in this clip">${STEM_LABELS[s]}</button>`;
+  }).join("");
+  return `<div class="rx-row"><span class="rx-field-label">2nd song</span>${toggles}
+    <label for="rxOverBar" style="min-width:auto">from bar</label>
+    <input id="rxOverBar" class="rx-input rx-num" type="number" min="1" max="${barCount(S.guest.starts)}" value="${bar}" />
+    <label for="rxOverGain" style="min-width:auto">Level</label>
+    <input id="rxOverGain" class="rx-range" type="range" min="-24" max="6" step="0.5" value="${c.over.gain_db}" />
+    <button class="rx-btn rx-sm-text" data-act="unover" type="button">Take out</button></div>`;
 }
 
 function renderInspector() {
@@ -820,6 +1066,7 @@ function renderInspector() {
         <span class="rx-muted-text">of ${n} in the original</span>
       </div>
       <div class="rx-row"><span class="rx-field-label">Stems</span>${stemToggles([c])}</div>
+      ${it.over ? overRow(c, it) : ""}
       <div class="rx-row">
         <label for="rxGain">Level</label>
         <input id="rxGain" class="rx-range" type="range" min="-24" max="6" step="0.5" value="${c.gain_db}" />
@@ -844,6 +1091,15 @@ function renderInspector() {
 function wireInspector() {
   const box = el.inspector;
   box.addEventListener("click", (e) => {
+    const overStem = e.target.closest("[data-over-stem]")?.dataset.overStem;
+    if (overStem) {
+      const { id, over } = clipById(selectedIds()[0]);
+      const on = over.stems.includes(overStem);
+      if (on && over.stems.length === 1) { toast("Use Take out to remove the second song from this clip"); return; }
+      const stems = STEM_ORDER.filter((x) => (x === overStem ? !on : over.stems.includes(x)));
+      commit({ clips: updateClip(S.current.clips, id, { over: { ...over, stems } }) });
+      return;
+    }
     const stem = e.target.closest(".rx-stem-toggle");
     if (stem) {
       const s = stem.dataset.stem;
@@ -869,6 +1125,7 @@ function wireInspector() {
     else if (act === "rclear") setSelection([], null);
     else if (act === "split") splitAtPlayhead();
     else if (act === "half") splitInHalf();
+    else if (act === "unover") commit({ clips: clearOver(S.current.clips, selectedIds()) });
     else if (act === "loop") { S.loopOn = true; toRemixMode(); applyLoop(); }
     else if (act === "listen") {
       const it = itemById(selectedIds()[0]);
@@ -892,7 +1149,13 @@ function wireInspector() {
       if (!Number.isFinite(a) || !Number.isFinite(b)) { renderInspector(); return; }
       a = Math.max(0, Math.min(n - 1, a));
       b = Math.max(a + 1, Math.min(n, b));
-      commit({ clips: updateClip(S.current.clips, id, { from_bar: a, to_bar: b }) });
+      const over = shiftOver(c.over, c.from_bar, a, beatsBetween);
+      commit({ clips: updateClip(S.current.clips, id, { from_bar: a, to_bar: b, over }) });
+    } else if (t.id === "rxOverBar") {
+      const bar = Math.max(1, Math.min(barCount(S.guest.starts), Math.round(Number(t.value)) || 1));
+      commit({ clips: updateClip(S.current.clips, id, { over: { ...c.over, from_bar: bar - 1, skip: 0 } }) });
+    } else if (t.id === "rxOverGain") {
+      commit({ clips: updateClip(S.current.clips, id, { over: { ...c.over, gain_db: Number(t.value) } }) });
     } else if (t.id === "rxGain") {
       commit({ clips: updateClip(S.current.clips, id, { gain_db: Number(t.value) }) });
     } else if (t.id === "rxFadeIn" || t.id === "rxFadeOut") {
@@ -913,61 +1176,76 @@ function wireInspector() {
 
 // ─── Mixer ───────────────────────────────────────────────────
 
+/** The mixer's rows: the player's name for each stem, and which mix holds it. */
+function mixRows() {
+  const row = (prefix, mix) => (stem) => ({ stem, name: prefix + stem, mix });
+  return [
+    ...songStems().map(row("", S.current.mix)),
+    ...guestStems().map(row(GUEST, S.current.guestMix)),
+  ];
+}
+
 function applyMix() {
   if (!player || !S.current) return;
-  for (const s of songStems()) {
-    const m = S.current.mix[s] || {};
-    player.setStemMix(s, { gainDb: m.gain_db || 0, mute: !!m.mute });
+  for (const { stem, name, mix } of mixRows()) {
+    const m = mix[stem] || {};
+    player.setStemMix(name, { gainDb: m.gain_db || 0, mute: !!m.mute });
   }
   player.setSolo(S.solo);
 }
 
 function renderMixer() {
-  el.mixer.innerHTML = songStems().map((s) => {
-    const m = S.current?.mix[s] || {};
+  const rowHtml = ({ stem, name, mix }) => {
+    const m = mix[stem] || {};
     const db = m.gain_db || 0;
-    return `<div class="rx-mix-row" data-stem="${s}" style="--sc:${STEM_COLORS[s]}">
-      <span class="rx-mix-name">${STEM_LABELS[s]}</span>
-      <button type="button" class="rx-ms m" aria-pressed="${!!m.mute}" title="Mute ${STEM_LABELS[s]} in the whole remix">M</button>
-      <button type="button" class="rx-ms s" aria-pressed="${S.solo.has(s)}" title="Solo ${STEM_LABELS[s]} (only while listening, not saved)">S</button>
-      <input type="range" min="-24" max="6" step="0.5" value="${db}" aria-label="${STEM_LABELS[s]} level" />
+    const label = STEM_LABELS[stem];
+    return `<div class="rx-mix-row" data-name="${name}" style="--sc:${STEM_COLORS[stem]}">
+      <span class="rx-mix-name">${label}</span>
+      <button type="button" class="rx-ms m" aria-pressed="${!!m.mute}" title="Mute ${label} in the whole remix">M</button>
+      <button type="button" class="rx-ms s" aria-pressed="${S.solo.has(name)}" title="Solo ${label} (only while listening, not saved)">S</button>
+      <input type="range" min="-24" max="6" step="0.5" value="${db}" aria-label="${label} level" />
       <span class="rx-db">${db > 0 ? "+" : ""}${db} dB</span>
     </div>`;
-  }).join("");
+  };
+  const rows = mixRows();
+  const own = rows.filter((r) => !r.name.startsWith(GUEST));
+  const guest = rows.filter((r) => r.name.startsWith(GUEST));
+  el.mixer.innerHTML = own.map(rowHtml).join("")
+    + (guest.length ? `<div class="rx-mix-deck">Second song</div>${guest.map(rowHtml).join("")}` : "");
 }
 
 function wireMixer() {
+  const rowOf = (e) => {
+    const div = e.target.closest(".rx-mix-row");
+    const row = div && mixRows().find((r) => r.name === div.dataset.name);
+    return row && { ...row, div, now: { gain_db: 0, mute: false, ...(row.mix[row.stem] || {}) } };
+  };
   el.mixer.addEventListener("click", (e) => {
-    const row = e.target.closest(".rx-mix-row");
+    const row = rowOf(e);
     const btn = e.target.closest(".rx-ms");
     if (!row || !btn) return;
-    const s = row.dataset.stem;
     if (btn.classList.contains("m")) {
-      const m = { gain_db: 0, mute: false, ...(S.current.mix[s] || {}) };
-      m.mute = !m.mute;
-      S.current.mix[s] = m;
+      row.mix[row.stem] = { ...row.now, mute: !row.now.mute };
       scheduleSave();
       renderArrangement();
-    } else {
-      if (S.solo.has(s)) S.solo.delete(s); else S.solo.add(s);
-    }
+    } else if (S.solo.has(row.name)) S.solo.delete(row.name);
+    else S.solo.add(row.name);
     applyMix();
     renderMixer();
   });
   el.mixer.addEventListener("input", (e) => {
-    const row = e.target.closest(".rx-mix-row");
+    const row = rowOf(e);
     if (!row || e.target.type !== "range") return;
-    const s = row.dataset.stem;
     const v = Number(e.target.value);
-    S.current.mix[s] = { gain_db: v, mute: !!S.current.mix[s]?.mute };
-    row.querySelector(".rx-db").textContent = `${v > 0 ? "+" : ""}${v} dB`;
+    row.mix[row.stem] = { ...row.now, gain_db: v };
+    row.div.querySelector(".rx-db").textContent = `${v > 0 ? "+" : ""}${v} dB`;
     applyMix();
     scheduleSave();
   });
   el.mixer.addEventListener("dblclick", (e) => {
-    const row = e.target.closest(".rx-mix-row");
+    const row = rowOf(e);
     if (!row || e.target.type !== "range") return;
-    S.current.mix[row.dataset.stem] = { gain_db: 0, mute: !!S.current.mix[row.dataset.stem]?.mute };
+    row.mix[row.stem] = { ...row.now, gain_db: 0 };
     applyMix();
     renderMixer();
     scheduleSave();
@@ -1019,7 +1297,7 @@ function inRange(t) {
 
 /** The arrangement with the selected bars cut out of their neighbours, and those clips' ids. */
 function rangeSplit() {
-  return splitRange(S.current.clips, S.starts, S.range[0], S.range[1]);
+  return splitRange(S.current.clips, S.starts, S.range[0], S.range[1], beatsBetween);
 }
 
 /** Make the selected bars clips of their own (S), and select them. */
@@ -1236,7 +1514,7 @@ function paste() {
   const copies = cloneClips(S.clipboard);
   if (S.range) {
     // After the selected bars: cut there first, so the paste lands on that bar line.
-    const out = splitRange(S.current.clips, S.starts, 0, S.range[1]);
+    const out = splitRange(S.current.clips, S.starts, 0, S.range[1], beatsBetween);
     commit({ clips: insertClips(out.clips, out.ids.length, copies) }, { select: copies.map((c) => c.id) });
     return;
   }
@@ -1247,7 +1525,7 @@ function splitAt(id, remixT) {
   const it = itemById(id);
   if (!it) return false;
   const bar = nearestBar(S.starts, it.srcStart + (remixT - it.at));
-  const out = splitClip(S.current.clips, id, bar);
+  const out = splitClip(S.current.clips, id, bar, beatsBetween);
   if (!out) return false;
   commit({ clips: out.clips }, { select: [out.ids[1]] });
   return true;
@@ -1255,7 +1533,7 @@ function splitAt(id, remixT) {
 
 function splitInHalf(ids = selectedIds()) {
   if (!ids.length) { toast("Select a clip to split it in half"); return; }
-  const out = splitClipsInHalf(S.current.clips, ids);
+  const out = splitClipsInHalf(S.current.clips, ids, beatsBetween);
   if (!out) { toast("A one-bar clip can't be split in half"); return; }
   commit({ clips: out.clips }, { select: out.ids });
 }
@@ -1490,6 +1768,7 @@ function startTrim(e, id, edge) {
     const c = clipById(id);
     const t = edge === "r" ? srcStart + (x - leftPx) / S.pps : srcEnd - (rightPx - x) / S.pps;
     const patch = snapTrim(c, edge, nearestBar(S.starts, t), S.snap, n);
+    if (patch.from_bar != null) patch.over = shiftOver(c.over, c.from_bar, patch.from_bar, beatsBetween);
     const next = { ...c, ...patch };
     el.ghost.innerHTML = `${esc(srcBarsText(next.from_bar, next.to_bar))} <small>${barsLabel(next.to_bar - next.from_bar)}</small>`;
     el.ghost.style.left = `${ev.clientX + 24}px`;
@@ -1604,7 +1883,8 @@ function hideCtx() {
 
 function srcTime(clientX) {
   const r = el.srcWrap.getBoundingClientRect();
-  return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * songDuration();
+  const { from, span } = songView(S.starts);
+  return from + Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * span;
 }
 
 function dragBars(e, a, b, label, color) {
@@ -1625,7 +1905,7 @@ function wireSource() {
     if (!chip || e.button !== 0) return;
     e.preventDefault();
     const s = el.srcSections._sections[Number(chip.dataset.i)];
-    const [a, b] = sectionBars(s, S.starts);
+    const [a, b] = sectionBars(s, S.songStarts);
     pressOrDrag(e, {
       onClick: () => {
         S.srcSel = [a, b];
@@ -1639,7 +1919,7 @@ function wireSource() {
     const chip = e.target.closest(".rx-src-chip");
     if (!chip) return;
     const s = el.srcSections._sections[Number(chip.dataset.i)];
-    const [a, b] = sectionBars(s, S.starts);
+    const [a, b] = sectionBars(s, S.songStarts);
     appendClips([makeClip({ label: s.label, color: colorForSection(s), from_bar: a, to_bar: b })]);
     toast(`Added ${s.label} to the end`, { ms: 1400 });
   });
@@ -1688,7 +1968,7 @@ function wireSource() {
         const bar = barAt(S.starts, t0);
         S.srcSel = null;
         renderSourceSel();
-        audition(S.starts[bar], songDuration());
+        audition(S.starts[bar], S.starts[S.starts.length - 1]);
       }
     };
     window.addEventListener("pointermove", move);
@@ -1716,7 +1996,7 @@ function wireKeys() {
       if (!typing) setSelection([], null);
       return;
     }
-    if (typing || S.drag) return;
+    if (typing || S.drag || !el.loading.classList.contains("hidden") || document.querySelector("dialog[open]")) return;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     let handled = true;
@@ -1775,11 +2055,13 @@ function exportRemix(ext) {
   });
 }
 
+const couldNotOpen = (e) => toast(`Could not open the remix: ${e.message}`, { error: true, ms: 6000 });
+
 function wireTop() {
   el.remixSelect.addEventListener("change", async () => {
     await flushSave();
     const r = S.remixes.find((x) => x.id === el.remixSelect.value);
-    if (r) openRemix(r);
+    if (r) openRemix(r).catch(couldNotOpen);
   });
   el.remixName.addEventListener("input", () => {
     S.current.name = el.remixName.value.trim().slice(0, 60) || "Remix";
@@ -1794,6 +2076,8 @@ function wireTop() {
     grid: S.current.grid,
     clips: S.current.clips,
     mix: S.current.mix,
+    bpm: S.current.bpm,
+    guest: S.current.guest && { ...S.current.guest, mix: S.current.guestMix },
   }).catch((e) => toast(`Could not copy: ${e.message}`, { error: true })));
   el.deleteBtn.addEventListener("click", deleteRemix);
   el.exportBtn.addEventListener("click", (e) => {
@@ -1831,6 +2115,13 @@ function wireTop() {
     el.snap.blur(); // give the keys back to the editor
     if (S.current) renderArrangement();
   });
+  el.steady.addEventListener("change", () => setTempo(el.steady.checked ? Math.round(songTempo()) : null));
+  el.steadyBpm.addEventListener("change", () => {
+    const bpm = Math.round(Number(el.steadyBpm.value) * 10) / 10;
+    if (bpm >= 40 && bpm <= 300) setTempo(bpm);
+    else { toast("Pick a tempo from 40 to 300 BPM"); renderGrid(); }
+  });
+  el.steadyBpm.addEventListener("keydown", (e) => { if (e.key === "Enter") el.steadyBpm.blur(); });
   el.downPrev.addEventListener("click", () => shift(-1));
   el.downNext.addEventListener("click", () => shift(1));
   el.zoomIn.addEventListener("click", () => zoom(1.4));
@@ -1838,7 +2129,7 @@ function wireTop() {
   el.zoomFit.addEventListener("click", () => { fitZoom(); renderArrangement(); updatePlayhead(S.remixPos); });
   el.helpBtn.addEventListener("click", () => el.help.showModal());
   el.reset.addEventListener("click", () => {
-    commit({ clips: clipsFromSections(S.song.sections, S.starts) }, { select: [] });
+    commit({ clips: clipsFromSections(S.song.sections, S.songStarts) }, { select: [] });
     toast("Back to the song as it is. Undo to get your arrangement back.", { ms: 3200 });
   });
   el.back = $("rxBack");
@@ -1860,6 +2151,59 @@ function wireTop() {
     });
   });
   window.addEventListener("pagehide", () => { if (el.save.textContent === "Saving…") flushSave({ keepalive: true }); });
+}
+
+// ─── The second song ─────────────────────────────────────────
+
+/** Swap part of the selected clips (or picked bars, or the whole remix) for the second song's. */
+function laySecondSong(part, fromBar) {
+  const stems = guestStems();
+  if (!partStems(part, stems).length) { toast(`The second song has no ${part} stem`); return; }
+  let { clips } = S.current;
+  let ids = selectedIds();
+  if (S.range) ({ clips, ids } = rangeSplit());
+  const whole = !ids.length;
+  if (whole) ids = clips.map((c) => c.id);
+  if (!ids.length) { toast("Add some clips first"); return; }
+  const next = layOver(clips, ids, { jobId: S.guest.jobId, part, stems, fromBar }, beatsBetween);
+  commit({ clips: next }, { select: whole ? [] : ids });
+  toast(whole ? `Swapped the ${part} in the whole remix. Undo, then select clips, to swap only some.` : `Swapped the ${part}`, { ms: 3200 });
+}
+
+function createSecondSongPanel() {
+  return createSecondSong({
+    state: () => {
+      const { guest } = S.current || {};
+      if (!guest) return null;
+      if (!S.guest) return { guest, title: "Unavailable", missing: S.guestMissing || "it is not loaded" };
+      return { ...S.guest, guest, title: S.guest.song.title || "Untitled" };
+    },
+    host: () => ({ id: S.jobId, key: S.song.key, scale: S.song.scale }),
+    bpm: () => S.current.bpm ?? Math.round(songTempo()),
+    snap: () => S.snap,
+    toast,
+    audition: (from, to) => audition(from, to, "guest"),
+    lay: laySecondSong,
+    setGrid: (patch) => {
+      const { guest } = S.current;
+      commit({ guest: { ...guest, grid: cleanGrid({ ...guest.grid, ...patch }) } });
+    },
+    setSemitones: (n) => {
+      if (n < -6 || n > 6) { toast("Six semitones is as far as a key can move"); return; }
+      commitDecks({ guest: { ...S.current.guest, semitones: n } });
+    },
+    choose: async (song) => {
+      const clips = clearOver(S.current.clips, S.current.clips.map((c) => c.id));
+      const guest = { job_id: song.job_id, grid: cleanGrid(null), semitones: keyShift(S.song, song) ?? 0 };
+      if (await commitDecks({ clips, guest, bpm: S.current.bpm ?? Math.round(songTempo()) })) {
+        S.current.guestMix = {};
+        applyMix();
+        renderMixer();
+        toast("Pick where it starts, then use its vocals or its instrumental", { ms: 4000 });
+      }
+    },
+    remove: () => commitDecks({ clips: clearOver(S.current.clips, S.current.clips.map((c) => c.id)), guest: null }),
+  });
 }
 
 // ─── Start ───────────────────────────────────────────────────
@@ -1894,6 +2238,7 @@ async function init() {
     if (SNAP_SIZES.includes(snap)) S.snap = snap;
   } catch { /* private mode */ }
   player = createRemixPlayer({ onTime, onEnded });
+  secondSong = createSecondSongPanel();
   wireTop();
   wireLane();
   wireSource();
@@ -1901,40 +2246,23 @@ async function init() {
   wireMixer();
   wireKeys();
 
-  el.loadingText.textContent = "Loading stems…";
-  const ok = await player.load(S.song.stems, (done, all) => {
-    el.loadingText.textContent = `Loading stems… ${done} / ${all}`;
-  });
-  if (!ok) {
-    fail('The stems could not be loaded. <a href="/" style="color:var(--accent)">Back to the studio</a>');
+  try {
+    // A new remix starts from the song as it is, and may need its length from the stems.
+    if (!S.remixes.length || !S.song.duration) await busy((say) => loadHost(null, say));
+    if (!S.song.duration) S.song.duration = player.bufferDuration();
+    if (!S.remixes.length) {
+      await newRemix({ name: "Remix 1" });
+    } else {
+      let last = null;
+      try { last = localStorage.getItem(lastKey()); } catch { /* private mode */ }
+      await openRemix(S.remixes.find((r) => r.id === last) || S.remixes[0]);
+    }
+  } catch (e) {
+    el.loading.classList.remove("hidden");
+    fail(`${esc(e.message)} <a href="/" style="color:var(--accent)">Back to the studio</a>`);
     return;
   }
-  if (!S.song.duration) S.song.duration = player.bufferDuration();
-
-  if (!S.remixes.length) {
-    await newRemix({ name: "Remix 1" });
-  } else {
-    let last = null;
-    try { last = localStorage.getItem(lastKey()); } catch { /* private mode */ }
-    openRemix(S.remixes.find((r) => r.id === last) || S.remixes[0]);
-  }
-  el.loading.classList.add("hidden");
   if (!S.song.has_beats) toast(`This song has no beat grid, so bars are counted at ${S.song.bpm || 120} BPM.`, { ms: 5000 });
-
-  // Waveforms arrive after the page is usable.
-  player.envelopes(ENV_RATE).then((envs) => {
-    S.envs = envs;
-    let max = 0;
-    const len = Math.max(...[...envs.values()].map((e) => e.length));
-    for (let i = 0; i < len; i++) {
-      let sum = 0;
-      for (const e of envs.values()) sum += e[i] || 0;
-      if (sum > max) max = sum;
-    }
-    S.envMax = max || 1;
-    renderSource();
-    renderArrangement();
-  });
 }
 
 init();

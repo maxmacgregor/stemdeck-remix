@@ -16,6 +16,12 @@ are not in the music (see PLAN.md, findings). static/js/remix/remixModel.js
 computes the same grid for playback; tests/fixtures/remix_grid_cases.json keeps
 the two in step.
 
+A remix can also have a steady tempo (`bpm`) and a second song (`guest`). At a
+steady tempo both songs play from stems conformed to it (app/pipeline/steady.py),
+so every bar is the same length and the two stay in time. A clip's `over` says
+which of the second song's stems play over it, and from where. Clips keep their
+bar numbers either way: `steady_starts` counts the same bars as `bar_starts`.
+
 Remixes are kept in `jobs/<id>/remixes.json`, not metadata.json: the pipeline
 rewrites metadata.json whole when a run finishes, and only knows the fields it
 was written for.
@@ -38,7 +44,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from app.core.config import STEM_NAMES
+from app.core.config import JOB_ID_RE, STEM_NAMES
 
 logger = logging.getLogger("stemdeck.arrangement")
 
@@ -60,6 +66,12 @@ MAX_BEATS_PER_BAR = 12
 DEFAULT_BEATS_PER_BAR = 4
 # Used only for a song with no beat grid, so its bars still exist.
 FALLBACK_BPM = 120.0
+# The steady tempo a remix can be set to, and how far the second song's key moves.
+MIN_STEADY_BPM = 40.0
+MAX_STEADY_BPM = 300.0
+MAX_SEMITONES = 6
+# A clip's place in the second song, in beats past `from_bar`.
+MAX_SKIP_BEATS = 40000.0
 
 # Held while remixes.json is read, changed and written back.
 _lock = threading.Lock()
@@ -147,6 +159,22 @@ def regular_beats(times: list[float]) -> list[float]:
     return out
 
 
+def grid_beats(beats: Any, duration: float, bpm: Any = None) -> list[float]:
+    """The beats every bar is counted from: the song's own, evened out, or a
+    steady count at `bpm` (or FALLBACK_BPM) from 0 when it has no usable ones."""
+    times = sorted(
+        t
+        for t in (_finite(b, -1.0) for b in (beats if isinstance(beats, list) else []))
+        if 0.0 <= t < duration
+    )
+    if len(times) < 2:
+        tempo = _finite(bpm, 0.0)
+        tempo = tempo if 20.0 <= tempo <= 400.0 else FALLBACK_BPM
+        step = 60.0 / tempo
+        times = [i * step for i in range(int(duration / step) + 1) if i * step < duration]
+    return regular_beats(times)
+
+
 def bar_starts(beats: Any, duration: float, grid: Any = None, bpm: Any = None) -> list[float]:
     """The start time of every bar, then the song's end: n + 1 times for n bars.
 
@@ -160,17 +188,7 @@ def bar_starts(beats: Any, duration: float, grid: Any = None, bpm: Any = None) -
     duration = max(0.0, _finite(duration, 0.0))
     if duration <= 0:
         return [0.0, 0.0]
-    times = sorted(
-        t
-        for t in (_finite(b, -1.0) for b in (beats if isinstance(beats, list) else []))
-        if 0.0 <= t < duration
-    )
-    if len(times) < 2:
-        tempo = _finite(bpm, 0.0)
-        tempo = tempo if 20.0 <= tempo <= 400.0 else FALLBACK_BPM
-        step = 60.0 / tempo
-        times = [i * step for i in range(int(duration / step) + 1) if i * step < duration]
-    times = regular_beats(times)
+    times = grid_beats(beats, duration, bpm)
     starts = [0.0]
     k = 1
     while True:
@@ -185,7 +203,50 @@ def bar_starts(beats: Any, duration: float, grid: Any = None, bpm: Any = None) -
     return starts
 
 
+def steady_starts(steady: dict[str, Any], grid: Any = None) -> list[float]:
+    """`bar_starts` for stems conformed to a steady tempo (app/pipeline/steady.py).
+
+    The same bars with the same numbers, but every edge is a whole number of
+    bars from the next. So bar 0 can start before the file does (silence, to
+    make the pickup up to a whole bar) and the last bar can end after it.
+    `steady` has `period` (seconds a beat), `first` (the beat the song's first
+    beat lands on), `beats` (how many there are) and `duration`.
+    """
+    g = clean_grid(grid)
+    bpb, down = g["beats_per_bar"], g["downbeat"]
+    period, count = float(steady["period"]), int(steady["beats"])
+    lead = int(steady["first"]) + down
+    beats = [-(-lead % bpb)]
+    k = 1
+    while down + k * bpb < count:
+        beats.append(lead + k * bpb)
+        k += 1
+    tail = float(steady["duration"]) / period - beats[-1]
+    beats.append(beats[-1] + bpb * max(1, math.ceil(tail / bpb - 1e-3)))
+    return [b * period for b in beats]
+
+
 # ─── Clips and remixes ────────────────────────────────────────
+
+
+def clean_over(raw: Any) -> dict[str, Any] | None:
+    """What a clip plays from the second song: `stems`, from `skip` beats past
+    the start of its bar `from_bar`. Splitting or trimming a clip moves `skip`,
+    so the second song stays where it was against the first."""
+    if not isinstance(raw, dict):
+        return None
+    job_id = raw.get("job_id")
+    stems = clean_stem_list(raw.get("stems"))
+    if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id) or not stems:
+        return None
+    skip = max(-MAX_SKIP_BEATS, min(MAX_SKIP_BEATS, _finite(raw.get("skip"), 0.0)))
+    return {
+        "job_id": job_id,
+        "from_bar": _int(raw.get("from_bar"), 0, 0, MAX_BAR),
+        "skip": round(skip, 3),
+        "stems": stems,
+        "gain_db": clean_gain_db(raw.get("gain_db")),
+    }
 
 
 def clean_clip(raw: Any) -> dict[str, Any] | None:
@@ -212,6 +273,7 @@ def clean_clip(raw: Any) -> dict[str, Any] | None:
         "gain_db": clean_gain_db(raw.get("gain_db")),
         "fade_in": round(fade_in, 3),
         "fade_out": round(fade_out, 3),
+        "over": clean_over(raw.get("over")),
     }
 
 
@@ -232,6 +294,27 @@ def clean_mix(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def clean_bpm(value: Any) -> float | None:
+    bpm = _finite(value, 0.0)
+    return round(bpm, 3) if MIN_STEADY_BPM <= bpm <= MAX_STEADY_BPM else None
+
+
+def clean_guest(raw: Any) -> dict[str, Any] | None:
+    """The second song: which, how its beats count into bars, its key change
+    and its own mix."""
+    if not isinstance(raw, dict):
+        return None
+    job_id = raw.get("job_id")
+    if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id):
+        return None
+    return {
+        "job_id": job_id,
+        "grid": clean_grid(raw.get("grid")),
+        "semitones": _int(raw.get("semitones"), 0, -MAX_SEMITONES, MAX_SEMITONES),
+        "mix": clean_mix(raw.get("mix")),
+    }
+
+
 def clean_remix(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -247,12 +330,16 @@ def clean_remix(raw: Any) -> dict[str, Any] | None:
             continue
         seen.add(clip["id"])
         clips.append(clip)
+    bpm = clean_bpm(raw.get("bpm"))
     return {
         "id": rid,
         "name": clean_text(raw.get("name"), NAME_MAX_CHARS) or "Remix",
         "grid": clean_grid(raw.get("grid")),
         "clips": clips,
         "mix": clean_mix(raw.get("mix")),
+        "bpm": bpm,
+        # Two songs only line up at a steady tempo, so without one there is no second song.
+        "guest": clean_guest(raw.get("guest")) if bpm else None,
         "created_at": _finite(raw.get("created_at"), 0.0),
         "updated_at": _finite(raw.get("updated_at"), 0.0),
     }

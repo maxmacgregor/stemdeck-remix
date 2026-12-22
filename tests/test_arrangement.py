@@ -9,9 +9,9 @@ import pytest
 
 from app.core import arrangement
 
-CASES = json.loads((Path(__file__).parent / "fixtures" / "remix_grid_cases.json").read_text())[
-    "cases"
-]
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "remix_grid_cases.json").read_text())
+CASES = FIXTURE["cases"]
+STEADY_CASES = FIXTURE["steady_cases"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -38,6 +38,7 @@ def test_a_clip_is_cleaned_to_its_known_fields():
         "gain_db": arrangement.MAX_GAIN_DB,
         "fade_in": 0.0,
         "fade_out": 0.0,
+        "over": None,
     }
 
 
@@ -112,3 +113,36 @@ def test_the_remix_limit_holds(tmp_path, monkeypatch):
     arrangement.create_remix(tmp_path, {})
     with pytest.raises(arrangement.RemixLimitError):
         arrangement.create_remix(tmp_path, {})
+
+
+# ─── A steady tempo and a second song ─────────────────────────
+
+
+@pytest.mark.parametrize("case", STEADY_CASES, ids=lambda c: c["name"])
+def test_steady_starts_match_the_fixture(case):
+    assert arrangement.steady_starts(case["steady"], case["grid"]) == pytest.approx(
+        case["expected"], abs=1e-9
+    )
+
+
+GUEST = {"job_id": "b1b2c3d4e5f6", "grid": {"beats_per_bar": 4, "downbeat": 1}, "semitones": 9}
+
+
+def test_a_second_song_needs_a_steady_tempo():
+    raw = {"id": "r1", "guest": GUEST}
+    assert arrangement.clean_remix(raw)["guest"] is None
+    kept = arrangement.clean_remix({**raw, "bpm": 124})
+    assert kept["bpm"] == 124 and kept["guest"]["job_id"] == GUEST["job_id"]
+    assert kept["guest"]["semitones"] == 6  # as far as a key moves
+
+
+@pytest.mark.parametrize("bpm", [0, 39, 301, "120", None, True, float("nan")])
+def test_a_tempo_that_makes_no_sense_is_dropped(bpm):
+    assert arrangement.clean_bpm(bpm) is None
+
+
+def test_over_keeps_only_what_plays():
+    over = {"job_id": GUEST["job_id"], "from_bar": 4, "stems": ["vocals", "kazoo"]}
+    assert arrangement.clean_over(over) == {**over, "stems": ["vocals"], "skip": 0, "gain_db": 0}
+    assert arrangement.clean_over({**over, "stems": []}) is None
+    assert arrangement.clean_over({**over, "job_id": "../../etc"}) is None

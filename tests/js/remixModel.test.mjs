@@ -11,10 +11,15 @@ import { fileURLToPath } from "node:url";
 
 import {
   barStarts,
+  beatCounter,
+  canStretch,
+  clearOver,
   clipsFromSections,
   createHistory,
   duplicateClips,
   itemAt,
+  keyShift,
+  layOver,
   layout,
   makeClip,
   moveClips,
@@ -25,16 +30,19 @@ import {
   removeClips,
   sectionBars,
   segments,
+  shiftOver,
   snapLines,
   snapTrim,
   splitClip,
   splitClipsInHalf,
   splitRange,
+  steadyStarts,
+  tempoChange,
   updateClip,
 } from "../../static/js/remix/remixModel.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { cases } = JSON.parse(readFileSync(join(here, "..", "fixtures", "remix_grid_cases.json"), "utf8"));
+const { cases, steady_cases: steadyCases } = JSON.parse(readFileSync(join(here, "..", "fixtures", "remix_grid_cases.json"), "utf8"));
 
 let passed = 0;
 function test(name, fn) {
@@ -250,6 +258,88 @@ test("history: undo, redo, and a new edit clears redo", () => {
   h.push(9);
   assert.equal(h.canRedo, false);
   assert.equal(h.current, 9);
+});
+
+// ─── A steady tempo and a second song ────────────────────────
+
+const near = (got, want) => {
+  assert.equal(got.length, want.length);
+  got.forEach((v, i) => assert.ok(Math.abs(v - want[i]) < 1e-9, `${i}: ${v} is not ${want[i]}`));
+};
+
+for (const c of steadyCases) {
+  test(c.name, () => near(steadyStarts(c.steady, c.grid), c.expected));
+}
+
+const JOB = "b1b2c3d4e5f6";
+const BARS = [0, 2, 4, 6, 8, 10, 12, 14, 16]; // 120 BPM, 4/4
+const guest = { jobId: JOB, starts: BARS, bpm: 120 };
+const beats = beatCounter(BARS, 120);
+const swap = { jobId: JOB, part: "vocals", stems: ["vocals", "drums"], fromBar: 2 };
+
+test("vocals laid over several clips run on as one unbroken stretch", () => {
+  const clips = [makeClip({ from_bar: 0, to_bar: 2 }), makeClip({ from_bar: 5, to_bar: 6 })];
+  const laid = layOver(clips, clips.map((c) => c.id), swap, beats);
+  assert.deepEqual(laid.map((c) => c.mute), [["vocals"], ["vocals"]]);
+  const { items } = layout(laid, BARS, guest);
+  assert.deepEqual(items.map((i) => i.over.srcStart), [4, 8]);
+  // The first song jumps there, the second does not.
+  assert.equal(items[0].xOut, true);
+  assert.equal(items[0].over.xOut, false);
+  assert.equal(items[1].over.xIn, false);
+});
+
+test("splitting a clip leaves the second song where it was", () => {
+  const [clip] = layOver([makeClip({ from_bar: 0, to_bar: 4 })], [], swap, beats);
+  const laid = layOver([clip], [clip.id], swap, beats);
+  const { clips } = splitClip(laid, clip.id, 1, beats);
+  const segs = segments(layout(clips, BARS, guest));
+  assert.equal(clips.length, 2);
+  assert.equal(segs.length, 1); // still plays as one
+  assert.equal(segs[0].over.srcStart, 4);
+  assert.equal(segs[0].len, 8);
+});
+
+test("trimming a clip's start keeps the second song in step with the first", () => {
+  const over = { job_id: JOB, from_bar: 2, skip: 0, stems: ["vocals"], gain_db: 0 };
+  assert.equal(shiftOver(over, 0, 1, beats).skip, 4);
+  assert.equal(shiftOver(over, 1, 0, beats).skip, -4);
+  assert.equal(shiftOver(null, 0, 1, beats), null);
+});
+
+test("a swap replaces the last one, keeps mutes made by hand, and can be taken out", () => {
+  const start = [makeClip({ from_bar: 0, to_bar: 2, mute: ["drums"] })];
+  const ids = start.map((c) => c.id);
+  const vocals = layOver(start, ids, swap, beats);
+  assert.deepEqual(vocals[0].mute, ["vocals", "drums"]);
+  const inst = layOver(vocals, ids, { ...swap, part: "instrumental" }, beats);
+  assert.deepEqual(inst[0].mute, ["drums", "bass", "guitar", "piano", "other"]);
+  assert.deepEqual(inst[0].over.stems, ["drums"]);
+  assert.deepEqual([clearOver(inst, ids)[0].over, clearOver(inst, ids)[0].mute], [null, []]);
+});
+
+test("a clip laid from another song plays nothing from this one", () => {
+  const over = { job_id: "ffffffffffff", from_bar: 0, skip: 0, stems: ["vocals"], gain_db: 0 };
+  const { items } = layout([makeClip({ from_bar: 0, to_bar: 1, over })], BARS, guest);
+  assert.equal(items[0].over, null);
+});
+
+test("the key change is the short way round, and relative keys already fit", () => {
+  const minor = (key) => ({ key, scale: "Natural Minor" });
+  const major = (key) => ({ key, scale: "Major" });
+  assert.equal(keyShift(minor("A"), major("C")), 0);
+  assert.equal(keyShift(minor("A"), minor("F#")), 3);
+  assert.equal(keyShift(major("C"), major("Bb")), 2);
+  assert.equal(keyShift(major("C"), major("D")), -2);
+  assert.equal(keyShift(major("C"), {}), null);
+});
+
+test("half and double time count as the same tempo", () => {
+  assert.ok(Math.abs(tempoChange(70, 140)) < 1e-9);
+  assert.ok(Math.abs(tempoChange(174, 87)) < 1e-9);
+  assert.equal(tempoChange(null, 120), null);
+  assert.equal(canStretch(tempoChange(117, 124)), true);
+  assert.equal(canStretch(tempoChange(82, 124)), false);
 });
 
 console.log(`remixModel: ${passed} passed`);

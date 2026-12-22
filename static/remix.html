@@ -73,6 +73,11 @@
           <button class="rx-icon-btn rx-sm" id="rxDownNext" type="button" title="Move the bar lines a beat later" aria-label="Downbeat later">›</button>
           <span class="rx-bpm" id="rxBpm"></span>
         </div>
+        <div class="rx-grid" title="Play and export the whole remix at one exact tempo. The song's own tempo wanders a little; a DJ's grid doesn't.">
+          <label for="rxSteady">Steady tempo</label>
+          <input id="rxSteady" type="checkbox" />
+          <input id="rxSteadyBpm" class="rx-input rx-steady-bpm hidden" type="number" min="40" max="300" step="0.1" aria-label="Steady tempo in BPM" />
+        </div>
         <div class="rx-grid" title="What the ruler, clip edges and picked bars snap to, counted from the start of each clip or section">
           <label for="rxSnap">Snap</label>
           <select id="rxSnap" class="rx-select rx-select-sm"></select>
@@ -103,6 +108,40 @@
         </div>
       </section>
 
+      <!-- A second song, to take vocals or an instrumental from -->
+      <section class="rx-panel rx-guest empty" id="rxGuest">
+        <div class="rx-panel-head">
+          <h2>Second song</h2>
+          <span class="rx-guest-title" id="rxGuestTitle"></span>
+          <span class="rx-hint" id="rxGuestHint"></span>
+          <div class="rx-guest-tools hidden" id="rxGuestTools">
+            <span class="rx-grid-label">Key</span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestKeyDown" type="button" title="Down a semitone" aria-label="Second song's key down a semitone">−</button>
+            <span class="rx-guest-key" id="rxGuestKey"></span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestKeyUp" type="button" title="Up a semitone" aria-label="Second song's key up a semitone">+</button>
+            <span class="rx-grid-label">Downbeat</span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestDownPrev" type="button" title="Move its bar lines a beat earlier" aria-label="Second song's downbeat earlier">‹</button>
+            <span class="rx-downbeat" id="rxGuestDownbeat">1</span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestDownNext" type="button" title="Move its bar lines a beat later" aria-label="Second song's downbeat later">›</button>
+            <span class="rx-divider"></span>
+            <button class="rx-btn rx-sm-text rx-primary" id="rxGuestVocals" type="button" title="Swap the vocals in the selected clips, or the whole remix when none are selected"></button>
+            <button class="rx-btn rx-sm-text rx-primary" id="rxGuestInstrumental" type="button" title="Swap everything but the vocals in the selected clips, or the whole remix when none are selected"></button>
+          </div>
+          <span class="rx-spacer"></span>
+          <button class="rx-btn rx-sm-text" id="rxGuestAdd" type="button">Add a second song…</button>
+          <button class="rx-btn rx-sm-text hidden" id="rxGuestChange" type="button">Change…</button>
+          <button class="rx-btn rx-sm-text hidden" id="rxGuestRemove" type="button">Remove</button>
+        </div>
+        <div class="rx-source hidden" id="rxGuestBody">
+          <div class="rx-src-sections" id="rxGuestSections"></div>
+          <div class="rx-src-wave-wrap" id="rxGuestWaveWrap">
+            <canvas id="rxGuestWave"></canvas>
+            <div class="rx-src-sel hidden" id="rxGuestSel"><span id="rxGuestSelLabel"></span></div>
+            <div class="rx-src-playhead hidden" id="rxGuestPlayhead"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- The arrangement: the remix itself -->
       <section class="rx-panel rx-arr-panel">
         <div class="rx-panel-head">
@@ -116,7 +155,7 @@
             <div class="rx-ruler" id="rxRuler"></div>
             <div class="rx-loop-band hidden" id="rxLoopBand"></div>
             <div class="rx-lane" id="rxLane"></div>
-            <div class="rx-range hidden" id="rxRange"><span id="rxRangeLabel"></span></div>
+            <div class="rx-bar-range hidden" id="rxRange"><span id="rxRangeLabel"></span></div>
             <div class="rx-caret hidden" id="rxCaret"></div>
             <div class="rx-playhead" id="rxPlayhead"></div>
           </div>
@@ -142,6 +181,13 @@
       <div class="rx-toast hidden" id="rxToast" role="status"></div>
       <div class="rx-ctx hidden" id="rxCtx" role="menu"></div>
       <div class="rx-ghost hidden" id="rxGhost"></div>
+
+      <dialog class="rx-help rx-picker" id="rxPicker" aria-labelledby="rxPickerHead">
+        <h3 id="rxPickerHead">Add a second song</h3>
+        <input id="rxPickerSearch" class="rx-input" type="search" placeholder="Search your library" aria-label="Search your library" />
+        <div class="rx-picker-list" id="rxPickerList"></div>
+        <button class="rx-btn" id="rxPickerCancel" type="button">Cancel</button>
+      </dialog>
 
       <dialog class="rx-help" id="rxHelp">
         <h3>Keyboard shortcuts</h3>
