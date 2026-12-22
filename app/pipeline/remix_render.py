@@ -288,7 +288,7 @@ def encode(
     codec = (
         ["-c:a", "pcm_s16le", "-f", "wav"]
         if fmt == "wav"
-        else ["-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3"]
+        else ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3", "-f", "mp3"]
     )
     subprocess.run(  # noqa: S603 -- list args, no shell, trusted ffmpeg
         [

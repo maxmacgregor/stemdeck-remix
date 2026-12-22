@@ -234,9 +234,12 @@ script.
 - Done: pick another song from the library (sorted by how well its tempo and key fit), lay its
   vocals or instrumental over the selected clips or the whole remix, change its key, downbeat,
   stems and levels. MP3 exports carry the title, artist, tempo and key.
+- Done: MP3 exports have hot cues at the start of each part (up to 8) and, at a steady tempo,
+  a beat grid, in Serato's tags (`app/pipeline/serato_tags.py`), which Mixxx reads too. Not
+  yet opened in either.
 - Not checked yet: real separated songs. It has only been tried on synthetic ones.
 - Not yet: dragging the second song's sections into the arrangement as clips of their own, a
-  steady tempo more than 25% from a song's own, and cue points in the export.
+  steady tempo more than 25% from a song's own, and cue points for rekordbox, Traktor or WAV.
 
 ### 6. Later ideas
 

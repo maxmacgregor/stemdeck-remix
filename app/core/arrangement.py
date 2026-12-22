@@ -385,6 +385,31 @@ def remix_duration(remix: dict[str, Any], starts: list[float]) -> float:
     return sum(e - s for s, e in clip_spans(remix["clips"], starts))
 
 
+def cue_points(
+    clips: list[dict[str, Any]], starts: list[float], downbeat: float, limit: int
+) -> list[tuple[float, dict[str, Any]]]:
+    """Where each part of the remix starts, in seconds, and the clip it starts with.
+
+    A clip split in two is still one part. A clip from bar 0 starts on the
+    song's first `downbeat`, not in the silence or pickup before it. With more
+    parts than `limit`, the first and then the longest are kept.
+    """
+    spans = clip_spans(clips, starts)
+    parts: list[tuple[float, float, dict[str, Any]]] = []  # start, length, clip
+    at = 0.0
+    for i, (clip, (a, b)) in enumerate(zip(clips, spans, strict=True)):
+        carries_on = i > 0 and abs(spans[i - 1][1] - a) < 1e-9
+        if carries_on and clips[i - 1]["label"] == clip["label"]:
+            start, length, first = parts[-1]
+            parts[-1] = (start, length + b - a, first)
+        else:
+            lead = max(0.0, downbeat - a) if a == starts[0] and downbeat < b else 0.0
+            parts.append((at + lead, b - a, clip))
+        at += b - a
+    rest = sorted(parts[1:], key=lambda p: p[1], reverse=True)[: limit - 1]
+    return [(start, clip) for start, _, clip in sorted(parts[:1] + rest, key=lambda p: p[0])]
+
+
 # ─── Storage ──────────────────────────────────────────────────
 
 

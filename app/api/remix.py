@@ -31,7 +31,7 @@ from app.core import arrangement
 from app.core.config import JOB_ID_RE, JOBS_DIR, STEM_NAMES
 from app.core.registry import get as registry_get
 from app.core.stem_files import stem_url
-from app.pipeline import remix_render, steady
+from app.pipeline import remix_render, serato_tags, steady
 from app.pipeline.audio_encoders import transpose_export
 from app.pipeline.grid_lock import LockError
 
@@ -237,17 +237,24 @@ def get_steady_stem(job_id: str, key: str, name: str) -> FileResponse:
     return FileResponse(path, media_type="audio/flac")
 
 
-def _render(job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]) -> np.ndarray:
-    """The remix as audio. Blocking."""
+def _render(
+    job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]
+) -> tuple[np.ndarray, list[serato_tags.Cue]]:
+    """The remix as audio, and a cue at the start of each part. Blocking."""
     bpm, guest = remix["bpm"], remix["guest"]
+    down = remix["grid"]["downbeat"]
     if bpm is None:
         beats = _beats(job_id)
         starts = arrangement.bar_starts(
             beats.get("beats"), _duration(job, beats), remix["grid"], job.bpm
         )
         host = remix_render.original_deck(job_dir / "stems", starts)
+        times = arrangement.grid_beats(beats.get("beats"), _duration(job, beats), job.bpm)
+        downbeat = times[min(down, len(times) - 1)]
     else:
-        host = steady.deck(*_prepare(job_id, job, job_dir, bpm), remix["grid"])
+        folder, manifest = _prepare(job_id, job, job_dir, bpm)
+        host = steady.deck(folder, manifest, remix["grid"])
+        downbeat = (manifest["first"] + down) * manifest["period"]
     second = None
     if guest is not None:
         try:
@@ -258,7 +265,9 @@ def _render(job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]) -> np.n
             ) from exc
         prepared = _prepare(guest["job_id"], guest_job, guest_dir, bpm, guest["semitones"])
         second = steady.deck(*prepared, guest["grid"])
-    return remix_render.render(host.load_stem, host.stems, host.starts, remix, guest=second)
+    audio = remix_render.render(host.load_stem, host.stems, host.starts, remix, guest=second)
+    parts = arrangement.cue_points(remix["clips"], host.starts, downbeat, serato_tags.MAX_CUES)
+    return audio, [serato_tags.Cue(at, clip["label"], clip["color"]) for at, clip in parts]
 
 
 def _tags(job: Any, remix: dict[str, Any]) -> dict[str, str]:
@@ -303,8 +312,10 @@ async def export_remix(job_id: str, remix_id: str, ext: Literal["wav", "mp3"]) -
     out = Path(name)
 
     def work() -> None:
-        audio = _render(job_id, job, job_dir, remix)
+        audio, cues = _render(job_id, job, job_dir, remix)
         remix_render.encode(audio, out, ext, tags=_tags(job, remix))
+        if ext == "mp3":
+            serato_tags.write(out, cues, remix["bpm"])
 
     try:
         await asyncio.to_thread(work)

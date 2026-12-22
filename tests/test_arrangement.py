@@ -115,6 +115,17 @@ def test_the_remix_limit_holds(tmp_path, monkeypatch):
         arrangement.create_remix(tmp_path, {})
 
 
+def test_cues_skip_the_silence_before_the_first_beat_and_keep_the_longest():
+    starts = [0.0, 3.0, 5.0, 7.0, 9.0]
+    clips = [
+        _clip("a", label="Intro", from_bar=0, to_bar=1),
+        _clip("b", label="Fill", from_bar=2, to_bar=3),
+        _clip("c", label="Chorus", from_bar=1, to_bar=4),
+    ]
+    got = arrangement.cue_points(clips, starts, 1.0, limit=2)
+    assert [(at, clip["label"]) for at, clip in got] == [(1.0, "Intro"), (5.0, "Chorus")]
+
+
 # ─── A steady tempo and a second song ─────────────────────────
 
 

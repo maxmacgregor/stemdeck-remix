@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import struct
 import subprocess
 from pathlib import Path
 
@@ -225,6 +227,43 @@ def test_an_mp3_carries_its_tempo_and_key(client, jobs_dir, tmp_path):
     tags = {k.lower(): v for k, v in _raw_tags(path).items()}
     assert tags["title"] == "My Song - Edit"
     assert tags["tbpm"] == "126.5" and tags["tkey"] == "F#m"
+
+
+def _geob(data: bytes, name: bytes) -> bytes:
+    """A GEOB frame's contents, found by its description."""
+    head = b"\0application/octet-stream\0\0" + name + b"\0"
+    at = data.index(b"GEOB")
+    while True:
+        size = int.from_bytes(data[at + 4 : at + 8], "big")
+        body = data[at + 10 : at + 10 + size]
+        if body.startswith(head):
+            return body[len(head) :]
+        at = data.index(b"GEOB", at + 10 + size)
+
+
+def test_an_mp3_has_a_cue_at_each_part_and_a_steady_grid(client, jobs_dir):
+    _song(jobs_dir)
+    clips = [
+        _clip("a", 0, 1, label="Intro"),
+        _clip("b", 2, 3, label="Drop"),
+        _clip("c", 3, 4, label="Drop"),  # carries on: the same part
+        _clip("d", 0, 1, label="Outro"),
+    ]
+    body = {"bpm": 120, "clips": clips}
+    rid = client.post(f"/api/jobs/{SONG}/remixes", json=body).json()["id"]
+    mp3 = client.get(f"/api/jobs/{SONG}/remixes/{rid}/export.mp3").content
+    text = _geob(mp3, b"Serato Markers2")[2:].rstrip(b"\0").replace(b"\n", b"")
+    blob = base64.b64decode(text, validate=True)
+    cues = []
+    at = 2
+    while blob[at : at + 4] == b"CUE\0":
+        size = int.from_bytes(blob[at + 4 : at + 8], "big")
+        cue = blob[at + 8 : at + 8 + size]
+        cues.append((cue[1], int.from_bytes(cue[2:6], "big"), cue[12:-1].decode()))
+        at += 8 + size
+    assert cues == [(0, 0, "Intro"), (1, 2000, "Drop"), (2, 6000, "Outro")]
+    grid = _geob(mp3, b"Serato BeatGrid")
+    assert struct.unpack(">Iff", grid[2:14]) == (1, 0.0, 120.0)
 
 
 def test_a_song_without_a_beat_grid_still_exports(client, jobs_dir, tmp_path):
