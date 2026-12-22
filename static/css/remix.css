@@ -147,9 +147,8 @@ button { font: inherit; color: inherit; }
 .rx-guest-tools { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .rx-guest-key { min-width: 74px; text-align: center; color: var(--fg); white-space: nowrap; }
 .rx-guest .rx-src-wave-wrap { height: 52px; }
-.rx-guest .rx-src-chip { cursor: pointer; }
-.rx-guest .rx-src-sel { pointer-events: none; }
 .rx-guest.empty .rx-panel-head { padding-bottom: 8px; }
+.rx-nudge { width: 62px; height: 24px; font-family: var(--font-mono); }
 .rx-steady-bpm { width: 72px; height: 24px; font-family: var(--font-mono); }
 .rx-picker { width: 560px; max-width: 92vw; }
 .rx-picker .rx-input { width: 100%; }

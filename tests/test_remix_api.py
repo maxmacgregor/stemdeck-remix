@@ -16,6 +16,7 @@ from app.core import registry as _registry
 from app.core.config import ffmpeg_executable
 from app.core.models import Job
 from app.main import app
+from app.pipeline import remix_render
 
 SONG = "a1b2c3d4e5f6"
 SR = 44100
@@ -264,6 +265,11 @@ def test_an_mp3_has_a_cue_at_each_part_and_a_steady_grid(client, jobs_dir):
     assert cues == [(0, 0, "Intro"), (1, 2000, "Drop"), (2, 6000, "Outro")]
     grid = _geob(mp3, b"Serato BeatGrid")
     assert struct.unpack(">Iff", grid[2:14]) == (1, 0.0, 120.0)
+
+
+def test_the_nudge_moves_the_second_song_later():
+    over = {"from_bar": 1, "skip": 2.0}
+    assert remix_render.over_start(over, [0.0, 2.0, 4.0], 120.0, 30) == pytest.approx(2.97)
 
 
 def test_a_song_without_a_beat_grid_still_exports(client, jobs_dir, tmp_path):

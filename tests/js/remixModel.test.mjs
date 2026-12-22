@@ -16,7 +16,13 @@ import {
   clearOver,
   clipsFromSections,
   createHistory,
+  beatClicks,
   duplicateClips,
+  remixClicks,
+  songParts,
+  steadyClicks,
+  guestClips,
+  isGuestClip,
   itemAt,
   keyShift,
   layOver,
@@ -316,6 +322,58 @@ test("a swap replaces the last one, keeps mutes made by hand, and can be taken o
   assert.deepEqual(inst[0].mute, ["drums", "bass", "guitar", "piano", "other"]);
   assert.deepEqual(inst[0].over.stems, ["drums"]);
   assert.deepEqual([clearOver(inst, ids)[0].over, clearOver(inst, ids)[0].mute], [null, []]);
+});
+
+test("the click follows each clip's own beats, high on the first of the bar", () => {
+  const clicks = beatClicks([0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5], { beats_per_bar: 4, downbeat: 0 });
+  const lay = layout([makeClip({ from_bar: 1, to_bar: 2 }), makeClip({ from_bar: 0, to_bar: 1 })], [0, 2, 4]);
+  const got = remixClicks(lay, clicks);
+  assert.deepEqual(got.map((c) => c.t), [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5]);
+  assert.deepEqual(got.filter((c) => c.strong).map((c) => c.t), [0, 2]);
+});
+
+test("at a steady tempo every bar line has a high click, silence before the song included", () => {
+  const steady = { period: 0.5, first: 1, beats: 20, duration: 10.3 };
+  const grid = { beats_per_bar: 4, downbeat: 2 };
+  const strong = steadyClicks(steady, grid).filter((c) => c.strong).map((c) => c.t);
+  const lines = steadyStarts(steady, grid);
+  assert.deepEqual(lines.slice(0, -1).filter((t) => !strong.includes(t)), []);
+});
+
+test("nudging the second song moves what is heard, not which bars it is", () => {
+  const over = { job_id: JOB, from_bar: 2, skip: 0, stems: ["vocals"], gain_db: 0 };
+  const [item] = layout([makeClip({ from_bar: 0, to_bar: 1, over })], BARS, { ...guest, nudge: 0.03 }).items;
+  assert.ok(Math.abs(item.over.srcStart - (guest.starts[2] - 0.03)) < 1e-9);
+  assert.equal(item.over.gridStart, guest.starts[2]);
+});
+
+test("a song with no sections still has parts to drag", () => {
+  const starts = Array.from({ length: 21 }, (_, i) => i * 2);
+  assert.deepEqual(songParts([], starts).map((p) => [p.from, p.to]), [[0, 8], [8, 16], [16, 20]]);
+});
+
+test("a section of the second song goes in as a clip of its own", () => {
+  // Twelve 2 s bars in the first song, forty in the second, at 120 BPM.
+  const line = (n) => Array.from({ length: n + 1 }, (_, i) => i * 2);
+  const grid = { starts: line(12), guestStarts: line(40), bpm: 120 };
+  const part = { jobId: JOB, stems: ["vocals", "drums"], label: "Drop", color: "#ffffff" };
+  const [clip, ...none] = guestClips({ ...part, from: 8, to: 12 }, { ...grid, after: 3 });
+  assert.equal(none.length, 0);
+  assert.ok(isGuestClip(clip));
+  assert.deepEqual([clip.from_bar, clip.to_bar], [3, 7]); // on from the clip before it
+  const at = { jobId: JOB, starts: grid.guestStarts, bpm: 120 };
+  const [item] = layout([clip], grid.starts, at).items;
+  assert.deepEqual([item.len, item.over.srcStart], [8, 16]);
+
+  // Longer than the first song: more clips, one unbroken stretch.
+  const long = guestClips({ ...part, from: 2, to: 25 }, grid);
+  const { items, total } = layout(long, grid.starts, at);
+  assert.equal(total, 46);
+  assert.ok(items.length > 1 && items.every((i, k) => k === 0 || !i.over.xIn));
+
+  // Taking the second song out removes them; swapping vocals leaves them be.
+  assert.deepEqual(clearOver([clip], [clip.id]), []);
+  assert.deepEqual(layOver([clip], [clip.id], swap, beats), [clip]);
 });
 
 test("a clip laid from another song plays nothing from this one", () => {

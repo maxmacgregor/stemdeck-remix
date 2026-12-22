@@ -43,6 +43,25 @@ test.describe("remix: a second song", () => {
     expect(res.status()).toBe(200);
   });
 
+  test("a section of it is dragged in as its own clip, and leaves with it", async ({ page }) => {
+    await openWithSecondSong(page);
+    const clips = page.locator(".rx-clip");
+    const before = await clips.count();
+    const from = await page.locator("#rxGuestSections .rx-src-chip").first().boundingBox();
+    const to = await clips.first().boundingBox();
+    await page.mouse.move(from.x + 5, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(to.x + 20, to.y + 20, { steps: 5 });
+    await page.mouse.move(to.x + 2, to.y + 20);
+    await page.mouse.up();
+    await expect(clips).toHaveCount(before + 1);
+    await expect(clips.first().locator(".rx-over-badge")).toHaveText("2: ALL");
+    await expect(clips.first().locator(".rx-mute-badge")).toHaveCount(0);
+
+    await page.locator("#rxGuestRemove").click();
+    await expect(clips).toHaveCount(before);
+  });
+
   test("removing it brings the first song's vocals back, and undo brings it back", async ({ page }) => {
     await openWithSecondSong(page);
     await page.locator("#rxGuestVocals").click();

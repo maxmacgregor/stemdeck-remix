@@ -51,12 +51,28 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
   const master = ctx.createGain();
   master.connect(ctx.destination);
 
+  // The click plays on its own bus, scheduled all the time so it can be turned on mid-song.
+  const clickBus = ctx.createGain();
+  clickBus.gain.value = 0;
+  clickBus.connect(ctx.destination);
+  const tone = (hz) => {
+    const buf = ctx.createBuffer(1, Math.round(ctx.sampleRate * 0.04), ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) {
+      const t = i / ctx.sampleRate;
+      d[i] = Math.sin(2 * Math.PI * hz * t) * Math.exp(-t * 110) * 0.7;
+    }
+    return buf;
+  };
+  const clickTones = { strong: tone(1900), weak: tone(1200) };
+
   const buffers = new Map();
   const buses = new Map();
   const mix = new Map(); // stem -> { gainDb, mute }
   let solo = new Set();
 
   let segs = [];
+  let clicks = []; // { t, strong } in timeline seconds
   let total = 0;
   let loop = null; // { start, end } in timeline seconds
   let stopAt = null;
@@ -246,6 +262,21 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     }
   }
 
+  /** The clicks in [from, to) of the timeline. */
+  function scheduleClicks(from, to) {
+    for (const c of clicks) {
+      if (c.t < from - 1e-6) continue;
+      if (c.t >= to - 1e-6) break;
+      const at = run.cursorCtx + c.t - from;
+      if (at < ctx.currentTime) continue;
+      const src = ctx.createBufferSource();
+      src.buffer = c.strong ? clickTones.strong : clickTones.weak;
+      src.connect(clickBus);
+      src.start(at);
+      run.sources.push({ src, ctxTo: at + src.buffer.duration });
+    }
+  }
+
   function scheduleAhead() {
     if (!run) return;
     const horizon = ctx.currentTime + LOOKAHEAD;
@@ -290,6 +321,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
         };
         scheduleTrack(seg, run.cursorPos, to, guest, inKind(over.xIn), outKind(over.xOut));
       }
+      scheduleClicks(run.cursorPos, to);
       run.anchors.push({ ctx: run.cursorCtx, pos: run.cursorPos, end: to });
       run.cursorCtx += to - run.cursorPos;
       run.cursorPos = to;
@@ -383,9 +415,10 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
   }
 
   /** Swap the timeline. Playing carries on from the same position. */
-  function setTimeline(nextSegs, nextTotal, { keepPosition = true } = {}) {
+  function setTimeline(nextSegs, nextTotal, { keepPosition = true, clicks: nextClicks = [] } = {}) {
     const pos = keepPosition ? position() : 0;
     segs = nextSegs;
+    clicks = nextClicks;
     total = nextTotal;
     if (playing) {
       stopRun();
@@ -406,6 +439,10 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
       stopRun();
       startRun(loop && (pos < loop.start || pos >= loop.end) ? loop.start : pos);
     }
+  }
+
+  function setClick(on) {
+    clickBus.gain.setTargetAtTime(on ? 1 : 0, ctx.currentTime, 0.005);
   }
 
   function setStopAt(t) {
@@ -454,6 +491,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     setTimeline,
     setLoop,
     setStopAt,
+    setClick,
     setStemMix,
     setSolo,
     position,

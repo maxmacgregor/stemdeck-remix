@@ -67,11 +67,8 @@ export function regularBeats(times) {
   return out;
 }
 
-/** Start time of every bar, then the song's end: n + 1 times for n bars. */
-export function barStarts(beats, duration, grid, bpm) {
-  const { beats_per_bar: bpb, downbeat: down } = cleanGrid(grid);
-  const dur = Math.max(0, finite(duration));
-  if (dur <= 0) return [0, 0];
+/** The beats every bar is counted from (arrangement.grid_beats). */
+export function gridBeats(beats, dur, bpm) {
   let times = (Array.isArray(beats) ? beats : [])
     .map((b) => finite(b, -1))
     .filter((t) => t >= 0 && t < dur)
@@ -83,7 +80,15 @@ export function barStarts(beats, duration, grid, bpm) {
     times = [];
     for (let i = 0; i * step < dur; i++) times.push(i * step);
   }
-  times = regularBeats(times);
+  return regularBeats(times);
+}
+
+/** Start time of every bar, then the song's end: n + 1 times for n bars. */
+export function barStarts(beats, duration, grid, bpm) {
+  const { beats_per_bar: bpb, downbeat: down } = cleanGrid(grid);
+  const dur = Math.max(0, finite(duration));
+  if (dur <= 0) return [0, 0];
+  const times = gridBeats(beats, dur, bpm);
   const starts = [0];
   for (let k = 1; ; k++) {
     const idx = down + k * bpb;
@@ -109,6 +114,31 @@ export function steadyStarts(steady, grid) {
   const last = beats[beats.length - 1];
   beats.push(last + bpb * Math.max(1, Math.ceil((duration / period - last) / bpb - 1e-3)));
   return beats.map((b) => b * period);
+}
+
+/** The beats of a song on its bar lines, as clicks: { t, strong }, strong on each bar's first. */
+export function beatClicks(times, grid) {
+  const { beats_per_bar: bpb, downbeat } = cleanGrid(grid);
+  return times.map((t, i) => ({ t, strong: i >= downbeat && (i - downbeat) % bpb === 0 }));
+}
+
+/** beatClicks for stems at a steady tempo: every beat from the first bar line to the last. */
+export function steadyClicks(steady, grid) {
+  const { beats_per_bar: bpb, downbeat } = cleanGrid(grid);
+  const { period, first } = steady;
+  const starts = steadyStarts(steady, grid);
+  const out = [];
+  for (let k = Math.round(starts[0] / period); k * period < starts[starts.length - 1] - 1e-6; k++) {
+    out.push({ t: k * period, strong: (((k - first - downbeat) % bpb) + bpb) % bpb === 0 });
+  }
+  return out;
+}
+
+/** A song's clicks where they fall in the remix. */
+export function remixClicks(lay, clicks) {
+  return lay.items.flatMap((it) => clicks
+    .filter((c) => c.t >= it.srcStart - 1e-6 && c.t < it.srcEnd - 1e-6)
+    .map((c) => ({ t: Math.max(it.at, it.at + c.t - it.srcStart), strong: c.strong })));
 }
 
 export const barCount = (starts) => Math.max(1, starts.length - 1);
@@ -154,8 +184,8 @@ export function clampBars(clip, starts) {
  * the join before / after the clip is crossfaded: a join where the next clip
  * carries straight on from this one in the original is not.
  *
- * With a second song (`guest`: { jobId, starts, bpm }) each item also has
- * `over`: { srcStart, stems, gain, xIn, xOut }, what it plays from that song, or
+ * With a second song (`guest`: { jobId, starts, bpm, nudge }, `nudge` in seconds) each item also has
+ * `over`: { srcStart, gridStart, stems, gain, xIn, xOut }, what it plays from that song, or
  * null. Its joins are judged on its own, as remix_render.render does.
  */
 export function layout(clips, starts, guest = null) {
@@ -185,8 +215,10 @@ function overAt(clip, guest) {
   const { over } = clip;
   if (!over || !guest || over.job_id !== guest.jobId) return null;
   const bar = Math.max(0, Math.min(barCount(guest.starts) - 1, over.from_bar));
+  const gridStart = guest.starts[bar] + (over.skip * 60) / guest.bpm;
   return {
-    srcStart: guest.starts[bar] + (over.skip * 60) / guest.bpm,
+    gridStart, // by its bar lines
+    srcStart: gridStart - (guest.nudge || 0), // what is heard there
     stems: over.stems,
     gain: dbToGain(over.gain_db || 0),
     xIn: false,
@@ -333,6 +365,10 @@ export function clipsFromSections(sections, starts) {
   if (cursor < n) gap(cursor, n);
   return clips;
 }
+
+/** A song as draggable parts, { label, color, from, to }: its sections, or 8-bar phrases without any. */
+export const songParts = (sections, starts) => clipsFromSections(sections, starts)
+  .map((c) => ({ label: c.label, color: c.color, from: c.from_bar, to: c.to_bar }));
 
 // ─── Edits (pure) ────────────────────────────────────────────
 
@@ -563,6 +599,11 @@ export function layOver(clips, ids, { jobId, part, stems, fromBar }, beatsBetwee
   let skip = 0;
   return clips.map((c) => {
     if (!want.has(c.id)) return c;
+    if (isGuestClip(c)) {
+      // Already the second song: it stays, and what is laid runs on after it.
+      skip = Math.round((skip + beatsBetween(c.from_bar, c.to_bar)) * 1000) / 1000;
+      return c;
+    }
     // Mutes left by an earlier swap go with it; ones made by hand stay.
     const kept = c.over ? [] : c.mute;
     const over = { job_id: jobId, from_bar: fromBar, skip, stems: partStems(part, stems), gain_db: 0 };
@@ -571,10 +612,49 @@ export function layOver(clips, ids, { jobId, part, stems, fromBar }, beatsBetwee
   });
 }
 
-/** Take the second song out of the clips in `ids`, and bring back what it replaced. */
+/**
+ * Whether a clip plays the second song and nothing of the first
+ * (arrangement.is_guest_clip): a section brought in from it by guestClips.
+ */
+export const isGuestClip = (c) => !!c.over && c.over.stems.length > 1 && STEM_ORDER.every((s) => c.mute.includes(s));
+
+/**
+ * Bars [from, to) of the second song as clips of their own. A clip always names
+ * bars of the first song, so these name some to set their length, all muted.
+ * `after` is the bar the clip before them ends on: where there is room they
+ * carry on from it, so unmuting the first song's drums keeps its groove going.
+ * One clip, unless the section is longer than the first song.
+ * `guestStarts` and `starts` are both songs' steady bar lines at `bpm`.
+ */
+export function guestClips({ jobId, stems, from, to, label, color }, { starts, guestStarts, bpm, after = 0 }) {
+  const n = barCount(starts);
+  // The first and last bars can be longer than the rest (steadyStarts).
+  const [lo, hi] = n >= 3 ? [1, n - 1] : [0, n];
+  const beatsBetween = beatCounter(starts, bpm);
+  let left = Math.max(1, Math.round(beatCounter(guestStarts, bpm)(from, to) / beatsBetween(lo, lo + 1)));
+  let at = after >= lo && after + left <= hi ? after : lo + Math.max(0, (hi - lo - left) >> 1);
+  let skip = 0;
+  const out = [];
+  while (left > 0) {
+    const len = Math.min(left, hi - at);
+    out.push(makeClip({
+      label, color, from_bar: at, to_bar: at + len, mute: [...STEM_ORDER],
+      over: { job_id: jobId, from_bar: from, skip, stems: [...stems], gain_db: 0 },
+    }));
+    skip = Math.round((skip + beatsBetween(at, at + len)) * 1000) / 1000;
+    left -= len;
+    at = lo;
+  }
+  return out;
+}
+
+/**
+ * Take the second song out of the clips in `ids`, and bring back what it
+ * replaced. A clip that is all second song replaced nothing, so it goes.
+ */
 export function clearOver(clips, ids) {
   const want = new Set(ids);
-  return clips.map((c) => (want.has(c.id) && c.over ? { ...c, over: null, mute: [] } : c));
+  return clips.filter((c) => !(want.has(c.id) && isGuestClip(c))).map((c) => (want.has(c.id) && c.over ? { ...c, over: null, mute: [] } : c));
 }
 
 const PITCH_CLASS = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };

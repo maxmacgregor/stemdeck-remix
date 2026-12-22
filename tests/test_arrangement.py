@@ -126,6 +126,36 @@ def test_cues_skip_the_silence_before_the_first_beat_and_keep_the_longest():
     assert [(at, clip["label"]) for at, clip in got] == [(1.0, "Intro"), (5.0, "Chorus")]
 
 
+def test_bars_start_where_the_detector_mostly_heard_them():
+    beats = [0.5 * i for i in range(64)]
+
+    def grid(*marks):
+        bars = [{"beat": at, "beats_per_bar": n} for at, n in marks]
+        got = arrangement.suggest_grid(beats, bars, 32.0)
+        return got["beats_per_bar"], got["downbeat"]
+
+    assert grid((1, 4)) == (4, 1)  # one beat of pickup
+    assert grid((2, 3)) == (3, 2)
+    assert grid((3, 4), (43, 3), (55, 4)) == (4, 3)  # a wobble is outvoted
+    assert grid((0, 4), (20, 3), (32, 4), (45, 4)) == (4, 0)  # no clear answer
+    assert grid() == (4, 0)
+
+
+def test_a_section_of_the_second_song_is_a_part_of_its_own():
+    starts = [0.0, 2.0, 4.0, 6.0, 8.0]
+    over = {"job_id": "a" * 12, "from_bar": 5, "skip": 0.0, "stems": ["vocals", "drums"]}
+    second = {"label": "Chorus", "mute": list(arrangement.STEM_NAMES), "over": over}
+    clips = [
+        _clip("a", label="Chorus", from_bar=0, to_bar=1),
+        _clip("b", **second, from_bar=1, to_bar=2),  # another song's chorus
+        _clip("c", **{**second, "over": {**over, "skip": 4.0}}, from_bar=3, to_bar=4),  # runs on
+        _clip("d", **second, from_bar=2, to_bar=3),  # the same section again
+    ]
+    clips = [arrangement.clean_clip(c) for c in clips]
+    got = arrangement.cue_points(clips, starts, 0.0, limit=8, bpm=120.0)
+    assert [at for at, _ in got] == [0.0, 2.0, 6.0]
+
+
 # ─── A steady tempo and a second song ─────────────────────────
 
 

@@ -131,10 +131,11 @@ def _add_stems(
         del audio
 
 
-def over_start(over: dict[str, Any], starts: list[float], bpm: float) -> float:
-    """Where in the second song (seconds) a clip's `over` starts."""
+def over_start(over: dict[str, Any], starts: list[float], bpm: float, nudge_ms: int = 0) -> float:
+    """Where in the second song (seconds) a clip's `over` starts. `nudge_ms`
+    plays the song that much later against its own bar lines."""
     bar = max(0, min(len(starts) - 2, int(over["from_bar"])))
-    return starts[bar] + over["skip"] * 60.0 / bpm
+    return starts[bar] + over["skip"] * 60.0 / bpm - nudge_ms / 1000.0
 
 
 def render(
@@ -173,7 +174,9 @@ def render(
         for i, clip in enumerate(clips):
             over = clip.get("over")
             if over and over["job_id"] == job_id:
-                overs[i] = over_start(over, guest.starts, remix["bpm"])
+                overs[i] = over_start(
+                    over, guest.starts, remix["bpm"], remix["guest"].get("nudge_ms", 0)
+                )
 
     def over_cut(i: int) -> bool:
         a, b = overs[i], overs[i + 1]

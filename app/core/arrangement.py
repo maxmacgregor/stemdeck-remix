@@ -32,6 +32,7 @@ loses only the entries that are not a remix, never the song.
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
@@ -70,6 +71,8 @@ FALLBACK_BPM = 120.0
 MIN_STEADY_BPM = 40.0
 MAX_STEADY_BPM = 300.0
 MAX_SEMITONES = 6
+# How far the second song can be slid against the first, either way.
+MAX_NUDGE_MS = 500
 # A clip's place in the second song, in beats past `from_bar`.
 MAX_SKIP_BEATS = 40000.0
 
@@ -203,6 +206,40 @@ def bar_starts(beats: Any, duration: float, grid: Any = None, bpm: Any = None) -
     return starts
 
 
+def suggest_grid(beats: Any, bars: Any, duration: float, bpm: Any = None) -> dict[str, int]:
+    """The grid a new remix starts from: where the detector mostly heard bars begin.
+
+    Its bars can change meter where the music does not (PLAN.md, findings), so
+    they only get a vote: a beat becomes the downbeat when most of the detected
+    bars start on it, and otherwise the count is from the first beat.
+    """
+    raw = [_finite(b, -1.0) for b in (beats if isinstance(beats, list) else [])]
+    marks = sorted(
+        (int(m["beat"]), int(m["beats_per_bar"]))
+        for m in (bars if isinstance(bars, list) else [])
+        if isinstance(m, dict)
+        and _finite(m.get("beat"), -1.0) >= 0
+        and _finite(m.get("beats_per_bar")) >= 1
+    )
+    times = grid_beats(beats, duration, bpm)
+    if len(raw) < 2 or not marks or not times:
+        return clean_grid(None)
+    downs: list[int] = []  # beats of `times` that detected bars start on
+    in_three = 0
+    for i, (at, size) in enumerate(marks):
+        end = marks[i + 1][0] if i + 1 < len(marks) else len(raw)
+        in_three += max(0, end - at) if size == 3 else 0
+        for t in raw[at:end:size]:
+            j = bisect.bisect_left(times, t)
+            near = [k for k in (j - 1, j) if 0 <= k < len(times)]
+            downs.append(min(near, key=lambda k: abs(times[k] - t)))
+    bpb = 3 if in_three >= 0.8 * len(raw) else DEFAULT_BEATS_PER_BAR
+    votes = [sum(d % bpb == phase for d in downs) for phase in range(bpb)]
+    best = max(range(bpb), key=lambda phase: votes[phase])
+    agreed = votes[best] >= 0.6 * max(1, len(downs))
+    return clean_grid({"beats_per_bar": bpb, "downbeat": best if agreed else 0})
+
+
 def steady_starts(steady: dict[str, Any], grid: Any = None) -> list[float]:
     """`bar_starts` for stems conformed to a steady tempo (app/pipeline/steady.py).
 
@@ -300,8 +337,8 @@ def clean_bpm(value: Any) -> float | None:
 
 
 def clean_guest(raw: Any) -> dict[str, Any] | None:
-    """The second song: which, how its beats count into bars, its key change
-    and its own mix."""
+    """The second song: which, how its beats count into bars, its key change,
+    how much later it plays than its beats say, and its own mix."""
     if not isinstance(raw, dict):
         return None
     job_id = raw.get("job_id")
@@ -311,6 +348,7 @@ def clean_guest(raw: Any) -> dict[str, Any] | None:
         "job_id": job_id,
         "grid": clean_grid(raw.get("grid")),
         "semitones": _int(raw.get("semitones"), 0, -MAX_SEMITONES, MAX_SEMITONES),
+        "nudge_ms": _int(raw.get("nudge_ms"), 0, -MAX_NUDGE_MS, MAX_NUDGE_MS),
         "mix": clean_mix(raw.get("mix")),
     }
 
@@ -385,25 +423,50 @@ def remix_duration(remix: dict[str, Any], starts: list[float]) -> float:
     return sum(e - s for s, e in clip_spans(remix["clips"], starts))
 
 
+def is_guest_clip(clip: dict[str, Any]) -> bool:
+    """Whether a clip plays the second song and nothing of the first: a section
+    brought in from it (remixModel.js, isGuestClip)."""
+    over = clip.get("over")
+    return bool(over) and len(over["stems"]) > 1 and set(STEM_NAMES) <= set(clip["mute"])
+
+
 def cue_points(
-    clips: list[dict[str, Any]], starts: list[float], downbeat: float, limit: int
+    clips: list[dict[str, Any]],
+    starts: list[float],
+    downbeat: float,
+    limit: int,
+    bpm: float | None = None,
 ) -> list[tuple[float, dict[str, Any]]]:
     """Where each part of the remix starts, in seconds, and the clip it starts with.
 
     A clip split in two is still one part. A clip from bar 0 starts on the
     song's first `downbeat`, not in the silence or pickup before it. With more
-    parts than `limit`, the first and then the longest are kept.
+    parts than `limit`, the first and then the longest are kept. `bpm` is the
+    remix's steady tempo, to tell where a clip of the second song carries on.
     """
+
+    def same_part(a: dict[str, Any], b: dict[str, Any], length: float) -> bool:
+        if a["label"] != b["label"] or is_guest_clip(a) != is_guest_clip(b):
+            return False
+        if not is_guest_clip(a):
+            return True
+        x, y = a["over"], b["over"]
+        ran = length * (bpm or 0.0) / 60.0
+        return x["from_bar"] == y["from_bar"] and abs(x["skip"] + ran - y["skip"]) < 0.01
+
     spans = clip_spans(clips, starts)
     parts: list[tuple[float, float, dict[str, Any]]] = []  # start, length, clip
     at = 0.0
     for i, (clip, (a, b)) in enumerate(zip(clips, spans, strict=True)):
-        carries_on = i > 0 and abs(spans[i - 1][1] - a) < 1e-9
-        if carries_on and clips[i - 1]["label"] == clip["label"]:
+        before = spans[i - 1]
+        # A second-song clip's own bars only set its length, so they needn't meet.
+        meets = i > 0 and (abs(before[1] - a) < 1e-9 or is_guest_clip(clip))
+        if meets and same_part(clips[i - 1], clip, before[1] - before[0]):
             start, length, first = parts[-1]
             parts[-1] = (start, length + b - a, first)
         else:
-            lead = max(0.0, downbeat - a) if a == starts[0] and downbeat < b else 0.0
+            pickup = a == starts[0] and downbeat < b and not is_guest_clip(clip)
+            lead = max(0.0, downbeat - a) if pickup else 0.0
             parts.append((at + lead, b - a, clip))
         at += b - a
     rest = sorted(parts[1:], key=lambda p: p[1], reverse=True)[: limit - 1]

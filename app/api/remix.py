@@ -75,6 +75,7 @@ class GuestBody(BaseModel):
     job_id: str = Field(pattern=r"^[a-f0-9]{12}$")
     grid: GridBody = Field(default_factory=GridBody)
     semitones: int = Field(default=0, ge=-arrangement.MAX_SEMITONES, le=arrangement.MAX_SEMITONES)
+    nudge_ms: int = Field(default=0, ge=-arrangement.MAX_NUDGE_MS, le=arrangement.MAX_NUDGE_MS)
     mix: dict[str, StemMixBody] = Field(default_factory=dict, max_length=16)
 
 
@@ -149,6 +150,9 @@ def list_remixes(job_id: str) -> dict:
             ],
             "has_beats": bool(beats.get("beats")),
             "beats": beats.get("beats") or [],
+            "grid": arrangement.suggest_grid(
+                beats.get("beats"), beats.get("bars"), _duration(job, beats), job.bpm
+            ),
         },
         "remixes": arrangement.load_remixes(job_dir),
     }
@@ -266,7 +270,7 @@ def _render(
         prepared = _prepare(guest["job_id"], guest_job, guest_dir, bpm, guest["semitones"])
         second = steady.deck(*prepared, guest["grid"])
     audio = remix_render.render(host.load_stem, host.stems, host.starts, remix, guest=second)
-    parts = arrangement.cue_points(remix["clips"], host.starts, downbeat, serato_tags.MAX_CUES)
+    parts = arrangement.cue_points(remix["clips"], host.starts, downbeat, serato_tags.MAX_CUES, bpm)
     return audio, [serato_tags.Cue(at, clip["label"], clip["color"]) for at, clip in parts]
 
 

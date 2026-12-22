@@ -11,25 +11,29 @@
 // second song's panel is secondSong.js; this file is the page.
 
 import {
+  STEM_ORDER,
   barAt,
   barCount,
-  barStarts,
   barsLabel,
+  barStarts,
+  beatClicks,
   beatCounter,
   clampBars,
   cleanGrid,
   clearOver,
-  cloneClips,
   clipsFromSections,
-  colorForSection,
+  cloneClips,
   createHistory,
   duplicateClips,
   fmtTime,
+  gridBeats,
+  guestClips,
   insertClips,
+  isGuestClip,
   itemAt,
   keyShift,
-  layOver,
   layout,
+  layOver,
   makeClip,
   moveClips,
   nearestBar,
@@ -37,17 +41,17 @@ import {
   nudgeClips,
   partStems,
   remixBarLines,
+  remixClicks,
   removeClips,
-  sectionBars,
-  sectionNames,
   segments,
   shiftOver,
   snapLines,
   snapTrim,
+  songParts,
   splitClip,
   splitClipsInHalf,
   splitRange,
-  STEM_ORDER,
+  steadyClicks,
   steadyStarts,
   updateClip,
 } from "./remixModel.js";
@@ -72,7 +76,7 @@ const el = {
   title: $("rxTitle"), remixSelect: $("rxRemixSelect"), remixName: $("rxRemixName"),
   newBtn: $("rxNew"), copyBtn: $("rxCopyRemix"), deleteBtn: $("rxDelete"), save: $("rxSave"),
   exportBtn: $("rxExport"), exportMenu: $("rxExportMenu"),
-  play: $("rxPlay"), toStart: $("rxToStart"), time: $("rxTime"), total: $("rxTotal"), loop: $("rxLoop"),
+  play: $("rxPlay"), toStart: $("rxToStart"), time: $("rxTime"), total: $("rxTotal"), loop: $("rxLoop"), click: $("rxClick"),
   undo: $("rxUndo"), redo: $("rxRedo"), bpb: $("rxBpb"), downPrev: $("rxDownPrev"), downNext: $("rxDownNext"),
   downbeat: $("rxDownbeat"), bpm: $("rxBpm"), zoomIn: $("rxZoomIn"), zoomOut: $("rxZoomOut"), zoomFit: $("rxZoomFit"),
   steady: $("rxSteady"), steadyBpm: $("rxSteadyBpm"),
@@ -100,6 +104,8 @@ const S = {
   starts: [0, 0], // bar lines in the stems being played
   lay: { items: [], total: 0 },
   segs: [],
+  clicks: [], // the remix's beats: { t, strong }
+  clickOn: false,
   rbars: { times: [0], firsts: [] }, // the remix's bar lines (remixBarLines)
   snap: 1, // bars: what the ruler, trims and picked bars snap to
   range: null, // [fromBar, toBar) of the remix, picked on the ruler
@@ -190,11 +196,17 @@ function recompute() {
     S.guest.songStarts = barStarts(song.beats, song.duration, guest.grid, song.bpm);
     S.guest.starts = steadyStarts(steady, guest.grid);
   }
-  S.lay = layout(S.current.clips, S.starts, S.guest && { jobId: S.guest.jobId, starts: S.guest.starts, bpm });
+  S.lay = layout(S.current.clips, S.starts, S.guest && { jobId: S.guest.jobId, starts: S.guest.starts, bpm, nudge: nudgeSec() });
+  S.clicks = remixClicks(S.lay, hostClicks());
   S.segs = segments(S.lay);
   S.rbars = remixBarLines(S.lay, S.starts);
   if (S.range && S.range[1] > S.rbars.times.length - 1) S.range = null;
 }
+
+/** Each song's own beats, for the click. */
+const hostClicks = () => (S.steady ? steadyClicks(S.steady, S.current.grid)
+  : beatClicks(gridBeats(S.beats, songDuration(), S.song?.bpm), S.current.grid));
+const nudgeSec = () => (S.current.guest?.nudge_ms || 0) / 1000;
 
 /** Bars of the remix the pointer snaps to: every `snap` bars from each clip's start. */
 function arrSnapLines() {
@@ -355,7 +367,7 @@ async function drawEnvelopes(prefix) {
 function pushTimeline() {
   if (!player) return;
   if (S.mode === "remix") {
-    player.setTimeline(S.segs, S.lay.total);
+    player.setTimeline(S.segs, S.lay.total, { clicks: S.clicks });
     applyLoop();
   }
   el.total.textContent = fmtTime(S.lay.total);
@@ -482,7 +494,7 @@ function defaultStarts() {
 
 async function newRemix({ name, grid, clips, mix, bpm, guest } = {}) {
   if (S.remixes.some((r) => r.id === S.current?.id)) await flushSave();
-  const g = cleanGrid(grid ?? null);
+  const g = cleanGrid(grid ?? S.song.grid);
   const starts = barStarts(S.beats, songDuration(), g, S.song?.bpm);
   const n = S.remixes.length + 1;
   const made = await api(`/api/jobs/${S.jobId}/remixes`, {
@@ -553,11 +565,13 @@ function audition(from, to, mode = "source") {
   const seg = { at: 0, len: view.span, srcStart: view.from, mute: [], gain: 1, fadeIn: 0, fadeOut: 0, xIn: false, xOut: false, over: null };
   if (mode === "guest") {
     seg.mute = STEM_ORDER;
-    seg.over = { srcStart: view.from, stems: STEM_ORDER, gain: 1, xIn: false, xOut: false };
+    seg.over = { srcStart: view.from - nudgeSec(), stems: STEM_ORDER, gain: 1, xIn: false, xOut: false };
   }
   player.setLoop(null);
   player.setStopAt(to - view.from);
-  player.setTimeline([seg], view.span, { keepPosition: false });
+  const own = mode === "guest" ? steadyClicks(S.guest.steady, S.current.guest.grid) : hostClicks();
+  const clicks = own.map((c) => ({ ...c, t: c.t - view.from }));
+  player.setTimeline([seg], view.span, { keepPosition: false, clicks });
   player.play(from - view.from);
   if (mode === "source") el.srcPlayhead.classList.remove("hidden");
   updatePlayButton();
@@ -573,7 +587,7 @@ function toRemixMode() {
   player.pause();
   S.mode = "remix";
   player.setStopAt(null);
-  player.setTimeline(S.segs, S.lay.total, { keepPosition: false });
+  player.setTimeline(S.segs, S.lay.total, { keepPosition: false, clicks: S.clicks });
   player.seek(Math.min(S.remixPos, S.lay.total));
   applyLoop();
   hideSongPlayheads();
@@ -589,6 +603,12 @@ function togglePlay() {
   if (player.isPlaying()) player.pause();
   else if (S.lay.total > 0) player.play();
   updatePlayButton();
+}
+
+function toggleClick() {
+  S.clickOn = !S.clickOn;
+  el.click.setAttribute("aria-pressed", String(S.clickOn));
+  player?.setClick(S.clickOn);
 }
 
 function updatePlayButton() {
@@ -620,7 +640,7 @@ function onEnded() {
   if (listening()) {
     S.mode = "remix";
     player.setStopAt(null);
-    player.setTimeline(S.segs, S.lay.total, { keepPosition: false });
+    player.setTimeline(S.segs, S.lay.total, { keepPosition: false, clicks: S.clicks });
     player.seek(S.remixPos);
     applyLoop();
     hideSongPlayheads();
@@ -762,16 +782,31 @@ function overText(stems) {
   return `2: ${what}`;
 }
 
+/** Which bars a clip plays, and of which song: "Bars 9–16 of the original". */
+function clipBarsText(it) {
+  if (!it.over || !isGuestClip(it.clip)) return `${srcBarsText(it.fromBar, it.toBar)} of the original`;
+  return `${srcBarsText(...guestBars(it))} of ${S.guest.song.title || "the second song"}`;
+}
+
+/** The second song's bars [a, b) under a layout item. */
+function guestBars(it) {
+  const { starts } = S.guest;
+  const a = barAt(starts, it.over.gridStart + 1e-6);
+  return [a, Math.max(a + 1, barAt(starts, it.over.gridStart + it.len - 1e-6) + 1)];
+}
+
 function clipEl(it) {
   const { clip } = it;
+  const fromGuest = !!it.over && isGuestClip(clip);
+  const [barA, barB] = fromGuest ? guestBars(it) : [it.fromBar, it.toBar];
   const w = Math.max(3, it.len * S.pps - 2);
   const d = document.createElement("div");
   d.className = `rx-clip${S.selected.has(clip.id) ? " selected" : ""}`;
   d.dataset.id = clip.id;
   d.style.cssText = `left:${(it.at * S.pps).toFixed(1)}px;width:${w.toFixed(1)}px;--cc:${clip.color}`;
-  d.title = `${clip.label}\n${srcBarsText(it.fromBar, it.toBar)} of the original · ${fmtTime(it.len)}`;
+  d.title = `${clip.label}\n${clipBarsText(it)} · ${fmtTime(it.len)}`;
   const bars = it.toBar - it.fromBar;
-  const badges = (clip.mute || [])
+  const badges = (fromGuest ? [] : clip.mute || [])
     .map((s) => `<span class="rx-mute-badge" style="--sc:${STEM_COLORS[s]}">${esc((STEM_LABELS[s] || s).slice(0, 3).toUpperCase())}</span>`)
     .join("");
   const over = it.over
@@ -781,7 +816,7 @@ function clipEl(it) {
   const fades = (clip.fade_in ? `<div class="rx-fade in" style="width:${(clip.fade_in * barPx).toFixed(1)}px"></div>` : "")
     + (clip.fade_out ? `<div class="rx-fade out" style="width:${(clip.fade_out * barPx).toFixed(1)}px"></div>` : "");
   d.innerHTML = `
-    <div class="rx-clip-head"><span class="rx-clip-label">${esc(clip.label)}</span>${w > 90 ? `<span class="rx-clip-bars">${it.fromBar + 1}–${it.toBar}</span>` : ""}</div>
+    <div class="rx-clip-head"><span class="rx-clip-label">${esc(clip.label)}</span>${w > 90 ? `<span class="rx-clip-bars">${barA + 1}–${barB}</span>` : ""}</div>
     <canvas class="rx-clip-wave"></canvas>
     ${fades}
     <div class="rx-clip-foot">${over}${badges}${gain}</div>
@@ -855,14 +890,14 @@ function renderSource() {
   const { from, span: d } = songView(S.starts);
   if (!d) return;
   const w = el.srcWrap.clientWidth;
-  const sections = sectionNames(S.song.sections || []);
-  el.srcSections.innerHTML = sections.map((s, i) => {
-    const [a, b] = sectionBars(s, S.songStarts);
+  const parts = songParts(S.song.sections, S.songStarts);
+  el.srcSections.innerHTML = parts.map((s, i) => {
+    const { from: a, to: b } = s;
     const left = ((S.starts[a] - from) / d) * 100;
     const width = ((S.starts[b] - S.starts[a]) / d) * 100;
-    return `<div class="rx-src-chip" data-i="${i}" style="left:${left}%;width:calc(${width}% - 2px);--sc:${colorForSection(s)}" title="${esc(s.label)} · ${srcBarsText(a, b)}. Drag into the arrangement, click to listen, double-click to add to the end.">${esc(s.label)}</div>`;
+    return `<div class="rx-src-chip" data-i="${i}" style="left:${left}%;width:calc(${width}% - 2px);--sc:${s.color}" title="${esc(s.label)} · ${srcBarsText(a, b)}. Drag into the arrangement, click to listen, double-click to add to the end.">${esc(s.label)}</div>`;
   }).join("");
-  el.srcSections._sections = sections;
+  el.srcSections._parts = parts;
 
   const c = el.srcWave;
   const dpr = window.devicePixelRatio || 1;
@@ -981,7 +1016,7 @@ function stemToggles(clips) {
 
 /** The second song's part in one clip. */
 function overRow(c, it) {
-  const bar = barAt(S.guest.starts, it.over.srcStart + 1e-6) + 1;
+  const bar = barAt(S.guest.starts, it.over.gridStart + 1e-6) + 1;
   const toggles = guestStems().map((s) => {
     const on = c.over.stems.includes(s);
     return `<button type="button" class="rx-stem-toggle" data-over-stem="${s}" aria-pressed="${on}" style="--sc:${STEM_COLORS[s]}" title="${on ? "Mute" : "Play"} the second song's ${STEM_LABELS[s]} in this clip">${STEM_LABELS[s]}</button>`;
@@ -991,7 +1026,7 @@ function overRow(c, it) {
     <input id="rxOverBar" class="rx-input rx-num" type="number" min="1" max="${barCount(S.guest.starts)}" value="${bar}" />
     <label for="rxOverGain" style="min-width:auto">Level</label>
     <input id="rxOverGain" class="rx-range" type="range" min="-24" max="6" step="0.5" value="${c.over.gain_db}" />
-    <button class="rx-btn rx-sm-text" data-act="unover" type="button">Take out</button></div>`;
+    ${isGuestClip(c) ? "" : '<button class="rx-btn rx-sm-text" data-act="unover" type="button">Take out</button>'}</div>`;
 }
 
 function renderInspector() {
@@ -1051,20 +1086,20 @@ function renderInspector() {
   const n = barCount(S.starts);
   const len = it.toBar - it.fromBar;
   box.innerHTML = `
-    <div class="rx-panel-head"><h2>Clip</h2><span class="rx-hint">${srcBarsText(it.fromBar, it.toBar)} of the original · ${barsLabel(len)} · ${fmtTime(it.len)}</span></div>
+    <div class="rx-panel-head"><h2>Clip</h2><span class="rx-hint">${esc(clipBarsText(it))} · ${barsLabel(len)} · ${fmtTime(it.len)}</span></div>
     <div class="rx-insp-body">
       <div class="rx-row">
         <label for="rxLabel">Name</label>
         <input id="rxLabel" class="rx-input rx-label-input" type="text" maxlength="64" value="${esc(c.label)}" spellcheck="false" />
         <input id="rxColor" type="color" value="${esc(c.color.length === 7 ? c.color : "#8391a5")}" title="Colour" />
       </div>
-      <div class="rx-row">
+      ${it.over && isGuestClip(c) ? "" : `<div class="rx-row">
         <label>Bars</label>
         <input id="rxFrom" class="rx-input rx-num" type="number" min="1" max="${n}" value="${it.fromBar + 1}" />
         <span class="rx-muted-text">to</span>
         <input id="rxTo" class="rx-input rx-num" type="number" min="1" max="${n}" value="${it.toBar}" />
         <span class="rx-muted-text">of ${n} in the original</span>
-      </div>
+      </div>`}
       <div class="rx-row"><span class="rx-field-label">Stems</span>${stemToggles([c])}</div>
       ${it.over ? overRow(c, it) : ""}
       <div class="rx-row">
@@ -1095,7 +1130,7 @@ function wireInspector() {
     if (overStem) {
       const { id, over } = clipById(selectedIds()[0]);
       const on = over.stems.includes(overStem);
-      if (on && over.stems.length === 1) { toast("Use Take out to remove the second song from this clip"); return; }
+      if (on && over.stems.length === 1) { toast("At least one of its stems has to play. To drop the second song, take it out or remove the clip"); return; }
       const stems = STEM_ORDER.filter((x) => (x === overStem ? !on : over.stems.includes(x)));
       commit({ clips: updateClip(S.current.clips, id, { over: { ...over, stems } }) });
       return;
@@ -1904,24 +1939,22 @@ function wireSource() {
     const chip = e.target.closest(".rx-src-chip");
     if (!chip || e.button !== 0) return;
     e.preventDefault();
-    const s = el.srcSections._sections[Number(chip.dataset.i)];
-    const [a, b] = sectionBars(s, S.songStarts);
+    const { from: a, to: b, label, color } = el.srcSections._parts[Number(chip.dataset.i)];
     pressOrDrag(e, {
       onClick: () => {
         S.srcSel = [a, b];
         renderSourceSel();
         audition(S.starts[a], S.starts[b]);
       },
-      onDrag: (ev) => dragBars(ev, a, b, s.label, colorForSection(s)),
+      onDrag: (ev) => dragBars(ev, a, b, label, color),
     });
   });
   el.srcSections.addEventListener("dblclick", (e) => {
     const chip = e.target.closest(".rx-src-chip");
     if (!chip) return;
-    const s = el.srcSections._sections[Number(chip.dataset.i)];
-    const [a, b] = sectionBars(s, S.songStarts);
-    appendClips([makeClip({ label: s.label, color: colorForSection(s), from_bar: a, to_bar: b })]);
-    toast(`Added ${s.label} to the end`, { ms: 1400 });
+    const { from: a, to: b, label, color } = el.srcSections._parts[Number(chip.dataset.i)];
+    appendClips([makeClip({ label, color, from_bar: a, to_bar: b })]);
+    toast(`Added ${label} to the end`, { ms: 1400 });
   });
 
   el.srcSel.addEventListener("pointerdown", (e) => {
@@ -2017,6 +2050,7 @@ function wireKeys() {
     else if (k === "s" && e.shiftKey) splitInHalf();
     else if (k === "s") splitAtPlayhead();
     else if (k === "l") toggleLoop();
+    else if (k === "c") toggleClick();
     else if (e.key === "ArrowLeft") { if (e.altKey) nudge(-1); else selectStep(-1, e.shiftKey); }
     else if (e.key === "ArrowRight") { if (e.altKey) nudge(1); else selectStep(1, e.shiftKey); }
     else if (e.key === "+" || e.key === "=") zoom(1.4);
@@ -2097,6 +2131,7 @@ function wireTop() {
   el.play.addEventListener("click", togglePlay);
   el.toStart.addEventListener("click", () => seekRemix(0));
   el.loop.addEventListener("click", toggleLoop);
+  el.click.addEventListener("click", toggleClick);
   el.undo.addEventListener("click", undo);
   el.redo.addEventListener("click", redo);
   el.bpb.addEventListener("change", () => {
@@ -2165,9 +2200,19 @@ function laySecondSong(part, fromBar) {
   const whole = !ids.length;
   if (whole) ids = clips.map((c) => c.id);
   if (!ids.length) { toast("Add some clips first"); return; }
+  const fits = clips.filter((c) => ids.includes(c.id) && !isGuestClip(c));
+  if (!fits.length) { toast("These clips are already the second song"); return; }
   const next = layOver(clips, ids, { jobId: S.guest.jobId, part, stems, fromBar }, beatsBetween);
   commit({ clips: next }, { select: whole ? [] : ids });
   toast(whole ? `Swapped the ${part} in the whole remix. Undo, then select clips, to swap only some.` : `Swapped the ${part}`, { ms: 3200 });
+}
+
+/** Bars [a, b) of the second song as clips, to go in at `index`. */
+function secondSongClips({ from, to, label, color }, index) {
+  return guestClips(
+    { jobId: S.guest.jobId, stems: guestStems(), from, to, label, color },
+    { starts: S.starts, guestStarts: S.guest.starts, bpm: S.current.bpm, after: S.lay.items[index - 1]?.toBar },
+  );
 }
 
 function createSecondSongPanel() {
@@ -2184,22 +2229,46 @@ function createSecondSongPanel() {
     toast,
     audition: (from, to) => audition(from, to, "guest"),
     lay: laySecondSong,
+    append: (part) => {
+      appendClips(secondSongClips(part, S.current.clips.length));
+      toast(`Added ${part.label} to the end`, { ms: 1400 });
+    },
+    press: (e, part, onClick) => pressOrDrag(e, {
+      onClick,
+      onDrag: (ev) => beginDrop(ev, {
+        label: part.label,
+        sub: barsLabel(part.to - part.from),
+        color: part.color,
+        onDrop: (index) => {
+          const added = secondSongClips(part, index);
+          commit({ clips: insertClips(S.current.clips, index, added) }, { select: added.map((c) => c.id) });
+        },
+      }),
+    }),
     setGrid: (patch) => {
       const { guest } = S.current;
       commit({ guest: { ...guest, grid: cleanGrid({ ...guest.grid, ...patch }) } });
     },
+    setNudge: (ms) => commit({ guest: { ...S.current.guest, nudge_ms: Math.max(-500, Math.min(500, Math.round(ms) || 0)) } }),
     setSemitones: (n) => {
       if (n < -6 || n > 6) { toast("Six semitones is as far as a key can move"); return; }
       commitDecks({ guest: { ...S.current.guest, semitones: n } });
     },
-    choose: async (song) => {
+    choose: async (picked) => {
+      let song;
+      try {
+        song = { ...picked, ...(await api(`/api/jobs/${picked.job_id}/remixes`)).song };
+      } catch (e) {
+        toast(`Could not open that song: ${e.message}`, { error: true });
+        return;
+      }
       const clips = clearOver(S.current.clips, S.current.clips.map((c) => c.id));
-      const guest = { job_id: song.job_id, grid: cleanGrid(null), semitones: keyShift(S.song, song) ?? 0 };
+      const guest = { job_id: song.job_id, grid: song.grid, nudge_ms: 0, semitones: keyShift(S.song, song) ?? 0 };
       if (await commitDecks({ clips, guest, bpm: S.current.bpm ?? Math.round(songTempo()) })) {
         S.current.guestMix = {};
         applyMix();
         renderMixer();
-        toast("Pick where it starts, then use its vocals or its instrumental", { ms: 4000 });
+        toast("Drag its sections into the remix, or use its vocals or instrumental over your clips", { ms: 5000 });
       }
     },
     remove: () => commitDecks({ clips: clearOver(S.current.clips, S.current.clips.map((c) => c.id)), guest: null }),
