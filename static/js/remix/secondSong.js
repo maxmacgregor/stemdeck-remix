@@ -29,7 +29,7 @@ const el = {
   tools: $("rxGuestTools"), body: $("rxGuestBody"), sections: $("rxGuestSections"),
   wrap: $("rxGuestWaveWrap"), wave: $("rxGuestWave"), sel: $("rxGuestSel"), selLabel: $("rxGuestSelLabel"),
   playhead: $("rxGuestPlayhead"), key: $("rxGuestKey"), keyDown: $("rxGuestKeyDown"), keyUp: $("rxGuestKeyUp"),
-  nudge: $("rxGuestNudge"), downPrev: $("rxGuestDownPrev"), downNext: $("rxGuestDownNext"), downbeat: $("rxGuestDownbeat"),
+  nudge: $("rxGuestNudge"), align: $("rxGuestAlign"), downPrev: $("rxGuestDownPrev"), downNext: $("rxGuestDownNext"), downbeat: $("rxGuestDownbeat"),
   append: $("rxGuestAppend"), vocals: $("rxGuestVocals"), instrumental: $("rxGuestInstrumental"),
   change: $("rxGuestChange"), remove: $("rxGuestRemove"),
   picker: $("rxPicker"), search: $("rxPickerSearch"), list: $("rxPickerList"), cancel: $("rxPickerCancel"),
@@ -64,13 +64,14 @@ export function fit(song, host, bpm) {
 }
 
 /**
- * `app`: { state(), host(), bpm(), choose(song), remove(), setSemitones(n), setGrid(patch), setNudge(ms),
+ * `app`: { state(), host(), bpm(), choose(song), remove(), setSemitones(n), setGrid(patch), setNudge(ms), alignDrums(),
  *          lay(part, fromBar), append(bars), press(event, bars, onClick), audition(from, to), toast(msg, opts), snap(), redraw() }
  * where `bars` is { from, to, label, color }, press() starts a drag into the remix, and state() is null or { song, starts, songStarts, envs, guest, title, missing }.
  */
 export function createSecondSong(app) {
   let sel = null; // [fromBar, toBar) picked in the second song
   let library = [];
+  let voiced = { envs: null, bar: 0 }; // the bar the singing starts on, for the peaks it was found in
   let parts = []; // the song as draggable parts, as drawn
 
   // ─── Picking a song ────────────────────────────────────────
@@ -192,9 +193,25 @@ export function createSecondSong(app) {
     if (st.envs.has("vocals")) draw([st.envs.get("vocals")], "rgba(239,68,68,.85)", st.envMax);
   }
 
+  /** The first bar with real singing in it: a vocal stem has faint bleed all through. */
+  function vocalBar(st) {
+    const env = st?.envs?.get("vocals");
+    if (!env) return 0;
+    if (voiced.envs === st.envs && voiced.starts === st.starts) return voiced.bar;
+    const levels = st.starts.slice(0, -1).map((t, k) => {
+      const [a, b] = [t, st.starts[k + 1]].map((x) => Math.max(0, Math.round(x * ENV_RATE)));
+      let sum = 0;
+      for (let i = a; i < b; i++) sum += env[i] || 0;
+      return sum / Math.max(1, b - a);
+    });
+    const loud = [...levels].sort((a, b) => a - b)[Math.floor(levels.length * 0.9)];
+    voiced = { envs: st.envs, starts: st.starts, bar: Math.max(0, levels.findIndex((v) => v > 0.3 * loud)) };
+    return voiced.bar;
+  }
+
   function renderSel(st = app.state()) {
     const start = sel?.[0] ?? 0;
-    el.vocals.textContent = `Use vocals from bar ${start + 1}`;
+    el.vocals.textContent = `Use vocals from bar ${(sel ? start : vocalBar(st)) + 1}`;
     el.instrumental.textContent = `Use instrumental from bar ${start + 1}`;
     el.sel.classList.toggle("hidden", !sel);
     el.append.disabled = !sel;
@@ -246,11 +263,12 @@ export function createSecondSong(app) {
     const { beats_per_bar: bpb, downbeat } = app.state().guest.grid;
     app.setGrid({ downbeat: (downbeat + d + bpb) % bpb });
   };
+  el.align.addEventListener("click", () => app.alignDrums());
   el.nudge.addEventListener("change", () => app.setNudge(Number(el.nudge.value)));
   el.nudge.addEventListener("keydown", (e) => { if (e.key === "Enter") el.nudge.blur(); });
   el.downPrev.addEventListener("click", () => moveDownbeat(-1));
   el.downNext.addEventListener("click", () => moveDownbeat(1));
-  el.vocals.addEventListener("click", () => app.lay("vocals", sel?.[0] ?? 0));
+  el.vocals.addEventListener("click", () => app.lay("vocals", sel?.[0] ?? vocalBar(app.state())));
   el.instrumental.addEventListener("click", () => app.lay("instrumental", sel?.[0] ?? 0));
 
   el.sections.addEventListener("pointerdown", (e) => {

@@ -27,11 +27,11 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from app.api.stems import _read_beat_grid
-from app.core import arrangement
+from app.core import arrangement, loops
 from app.core.config import JOB_ID_RE, JOBS_DIR, STEM_NAMES
 from app.core.registry import get as registry_get
 from app.core.stem_files import stem_url
-from app.pipeline import remix_render, serato_tags, steady
+from app.pipeline import loop_audio, remix_render, serato_tags, steady
 from app.pipeline.audio_encoders import transpose_export
 from app.pipeline.grid_lock import LockError
 
@@ -64,6 +64,7 @@ class ClipBody(BaseModel):
     fade_in: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
     fade_out: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
     over: OverBody | None = None
+    loops: list[str] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_LOOPS)
 
 
 class StemMixBody(BaseModel):
@@ -93,6 +94,9 @@ class RemixBody(BaseModel):
         default=None, ge=arrangement.MIN_STEADY_BPM, le=arrangement.MAX_STEADY_BPM
     )
     guest: GuestBody | None = None
+    loop_mix: dict[str, StemMixBody] = Field(
+        default_factory=dict, max_length=arrangement.MAX_REMIX_LOOPS
+    )
 
 
 def _job_dir(job_id: str) -> tuple[Any, Path]:
@@ -241,6 +245,21 @@ def get_steady_stem(job_id: str, key: str, name: str) -> FileResponse:
     return FileResponse(path, media_type="audio/flac")
 
 
+def _loops(remix: dict[str, Any]) -> dict[str, tuple[np.ndarray, float]]:
+    """The sound loops the remix plays, each at its tempo."""
+    out = {}
+    for loop_id in dict.fromkeys(x for clip in remix["clips"] for x in clip["loops"]):
+        loop = loops.load(loop_id)
+        if loop is None:
+            raise HTTPException(status_code=409, detail="a loop in this remix has been deleted")
+        try:
+            path = loop_audio.prepare(loop, remix["bpm"])
+        except LockError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        out[loop_id] = (remix_render.decode_stem(path), loop_audio.length(loop, remix["bpm"]))
+    return out
+
+
 def _render(
     job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]
 ) -> tuple[np.ndarray, list[serato_tags.Cue]]:
@@ -269,7 +288,9 @@ def _render(
             ) from exc
         prepared = _prepare(guest["job_id"], guest_job, guest_dir, bpm, guest["semitones"])
         second = steady.deck(*prepared, guest["grid"])
-    audio = remix_render.render(host.load_stem, host.stems, host.starts, remix, guest=second)
+    audio = remix_render.render(
+        host.load_stem, host.stems, host.starts, remix, guest=second, loops=_loops(remix)
+    )
     parts = arrangement.cue_points(remix["clips"], host.starts, downbeat, serato_tags.MAX_CUES, bpm)
     return audio, [serato_tags.Cue(at, clip["label"], clip["color"]) for at, clip in parts]
 

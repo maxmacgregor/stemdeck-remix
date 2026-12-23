@@ -127,6 +127,7 @@
             <label for="rxGuestNudge" title="Slide this song against the beat, in thousandths of a second. Up plays it later.">Nudge</label>
             <input id="rxGuestNudge" class="rx-input rx-nudge" type="number" min="-500" max="500" step="5" value="0" title="Slide this song against the beat. Up plays it later." />
             <span>ms</span>
+            <button class="rx-btn rx-sm-text" id="rxGuestAlign" type="button" title="Set the nudge so both songs' drums hit together">Line up</button>
             <span class="rx-divider"></span>
             <button class="rx-btn rx-sm-text" id="rxGuestAppend" type="button" title="Add the picked bars to the end of the remix. You can also drag them in." disabled>Add to end</button>
             <button class="rx-btn rx-sm-text rx-primary" id="rxGuestVocals" type="button" title="Swap the vocals in the selected clips, or the whole remix when none are selected"></button>
@@ -144,6 +145,25 @@
             <div class="rx-src-sel hidden" id="rxGuestSel"><span id="rxGuestSelLabel"></span></div>
             <div class="rx-src-playhead hidden" id="rxGuestPlayhead"></div>
           </div>
+        </div>
+      </section>
+
+      <!-- Sound loops brought in by the user -->
+      <section class="rx-panel rx-loops" id="rxLoops">
+        <div class="rx-panel-head">
+          <h2>Loops</h2>
+          <div class="rx-loop-chips" id="rxLoopChips"></div>
+          <span class="rx-hint" id="rxLoopHint">Add a drum break or any sound of your own. It is matched to the remix's tempo and repeats under your clips.</span>
+          <div class="rx-guest-tools hidden" id="rxLoopTools">
+            <label for="rxLoopBeats" title="How long the loop is, counted in beats. Change it if it plays at the wrong speed.">Length</label>
+            <select id="rxLoopBeats" class="rx-select rx-select-sm"></select>
+            <button class="rx-btn rx-sm-text rx-primary" id="rxLoopLay" type="button" title="Repeat it under the selected clips">Put under clips</button>
+            <button class="rx-btn rx-sm-text" id="rxLoopOwn" type="button" title="Add 8 bars of only this loop after the selected clip, or at the end">On its own</button>
+            <button class="rx-btn rx-sm-text rx-danger" id="rxLoopDelete" type="button">Delete</button>
+          </div>
+          <span class="rx-spacer"></span>
+          <input id="rxLoopFile" type="file" accept="audio/*" multiple hidden />
+          <button class="rx-btn rx-sm-text" id="rxLoopAdd" type="button">Add loops…</button>
         </div>
       </section>
 

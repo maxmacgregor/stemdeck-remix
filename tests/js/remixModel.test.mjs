@@ -16,7 +16,11 @@ import {
   clearOver,
   clipsFromSections,
   createHistory,
+  addLoop,
   beatClicks,
+  isSilenced,
+  loopClip,
+  removeLoop,
   duplicateClips,
   remixClicks,
   songParts,
@@ -350,6 +354,27 @@ test("nudging the second song moves what is heard, not which bars it is", () => 
 test("a song with no sections still has parts to drag", () => {
   const starts = Array.from({ length: 21 }, (_, i) => i * 2);
   assert.deepEqual(songParts([], starts).map((p) => [p.from, p.to]), [[0, 8], [8, 16], [16, 20]]);
+});
+
+test("a loop goes round across neighbouring clips, and starts again after a gap", () => {
+  const loop = "0123456789ab";
+  const clips = [[0, 1], [3, 4], [1, 2], [0, 1]].map(([a, b]) => makeClip({ from_bar: a, to_bar: b }));
+  const laid = addLoop(clips, [0, 1, 3].map((i) => clips[i].id), loop);
+  const lay = layout(laid, BARS);
+  assert.deepEqual(lay.items.map((i) => i.loops.map((l) => [l.srcStart, l.xIn, l.xOut])), [
+    [[0, true, false]], [[lay.items[0].len, false, true]], [], [[0, true, true]],
+  ]);
+  assert.deepEqual(removeLoop(laid, laid.map((c) => c.id), loop).flatMap((c) => c.loops), []);
+  // A split clip still plays as one.
+  const whole = addLoop([{ ...makeClip({ from_bar: 0, to_bar: 4 }), id: "w" }], ["w"], loop);
+  assert.equal(segments(layout(splitClip(whole, "w", 1).clips, BARS)).length, 1);
+});
+
+test("a loop on its own mutes the first song and keeps to its whole bars", () => {
+  const starts = [-1, 2, 4, 6, 8, 10, 13];
+  const clip = loopClip({ id: "0123456789ab", name: "Break" }, 8, starts);
+  assert.ok(isSilenced(clip));
+  assert.deepEqual([clip.from_bar, clip.to_bar], [1, 5]);
 });
 
 test("a section of the second song goes in as a clip of its own", () => {

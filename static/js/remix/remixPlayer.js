@@ -16,6 +16,9 @@
 // names that start with GUEST ("b:vocals"). A segment's `over` says which of them
 // sound and from where, with joins of its own.
 //
+// Sound loops are held as LOOP + their id ("l:0123456789ab") and go round from
+// where a segment's `loops` say.
+//
 // Graph, per stem:  source -> clip gain (level, fades) -> join gain (crossfade)
 //                   -> run gain (one per play, to stop cleanly) -> stem bus
 //                   (base mix: level, mute, solo) -> master -> destination
@@ -23,7 +26,8 @@
 import { XFADE_SEC } from "./remixModel.js";
 
 export const GUEST = "b:";
-const isGuest = (name) => name.startsWith(GUEST);
+export const LOOP = "l:";
+const deckOf = (name) => [GUEST, LOOP].find((p) => name.startsWith(p)) ?? "";
 
 const LOOKAHEAD = 1.5; // seconds scheduled ahead of the clock
 const TICK_MS = 100;
@@ -68,6 +72,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
 
   const buffers = new Map();
   const buses = new Map();
+  const loopSeconds = new Map(); // loop -> how long one pass is
   const mix = new Map(); // stem -> { gainDb, mute }
   let solo = new Set();
 
@@ -105,19 +110,31 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     }));
     if (!loaded.size) return false;
     unload(prefix);
-    for (const [name, buf] of loaded) {
-      buffers.set(name, buf);
-      const bus = ctx.createGain();
-      bus.connect(master);
-      buses.set(name, bus);
-      applyBus(name);
-    }
+    for (const [name, buf] of loaded) hold(name, buf);
     return true;
+  }
+
+  function hold(name, buf) {
+    buffers.set(name, buf);
+    if (buses.has(name)) return;
+    const bus = ctx.createGain();
+    bus.connect(master);
+    buses.set(name, bus);
+    applyBus(name);
+  }
+
+  /** Load a sound loop, one pass of it `seconds` long. Heard from the next setTimeline. */
+  async function loadLoop(id, url, seconds) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+    const buf = await ctx.decodeAudioData(await res.arrayBuffer());
+    loopSeconds.set(LOOP + id, seconds);
+    hold(LOOP + id, buf);
   }
 
   function unload(prefix) {
     for (const name of [...buffers.keys()]) {
-      if (isGuest(name) !== (prefix === GUEST)) continue;
+      if (deckOf(name) !== prefix) continue;
       buses.get(name)?.disconnect();
       buses.delete(name);
       buffers.delete(name);
@@ -195,7 +212,8 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
 
   /**
    * Start the stems of one song for [from, to) of a segment. `track` is what that
-   * song plays: { srcStart, gain, plays(name) }; the kinds are how it joins.
+   * song plays: { srcStart, gain, plays(name), round? }, `round` for one that goes round
+   * and round; the kinds are how it joins.
    */
   function scheduleTrack(seg, from, to, track, inKind, outKind) {
     const pre = inKind === "start" ? 0 : H;
@@ -204,7 +222,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     let srcFrom = track.srcStart + (from - seg.at) - pre;
     let dur = to - from + pre + post;
     // Before the song starts there is nothing to read: start that much later.
-    if (srcFrom < 0) { ctxFrom -= srcFrom; dur += srcFrom; srcFrom = 0; }
+    if (srcFrom < 0 && !track.round) { ctxFrom -= srcFrom; dur += srcFrom; srcFrom = 0; }
     const now = ctx.currentTime;
     if (ctxFrom < now) { const skip = now - ctxFrom; ctxFrom = now; srcFrom += skip; dur -= skip; }
     if (dur <= 0.002) return;
@@ -257,7 +275,15 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
         xg.gain.setValueCurveAtTime(CURVES[outKind].out, Math.max(ctxFrom + xfade, ctxTo - xfade), xfade);
       }
 
-      src.start(ctxFrom, srcFrom, dur);
+      if (track.round) {
+        const pass = loopSeconds.get(name);
+        src.loop = true;
+        src.loopEnd = pass;
+        src.start(ctxFrom, ((srcFrom % pass) + pass) % pass);
+        src.stop(ctxTo);
+      } else {
+        src.start(ctxFrom, srcFrom, dur);
+      }
       run.sources.push({ src, ctxTo });
     }
   }
@@ -310,16 +336,20 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
         return xOut ? "cut" : "cont";
       };
 
-      const own = { srcStart: seg.srcStart, gain: 1, plays: (n) => !isGuest(n) && !seg.mute.includes(n) };
+      const own = { srcStart: seg.srcStart, gain: 1, plays: (n) => !deckOf(n) && !seg.mute.includes(n) };
       scheduleTrack(seg, run.cursorPos, to, own, inKind(seg.xIn), outKind(seg.xOut));
       if (seg.over) {
         const { over } = seg;
         const guest = {
           srcStart: over.srcStart,
           gain: over.gain,
-          plays: (n) => isGuest(n) && over.stems.includes(n.slice(GUEST.length)),
+          plays: (n) => deckOf(n) === GUEST && over.stems.includes(n.slice(GUEST.length)),
         };
         scheduleTrack(seg, run.cursorPos, to, guest, inKind(over.xIn), outKind(over.xOut));
+      }
+      for (const l of seg.loops || []) {
+        const track = { srcStart: l.srcStart, gain: 1, round: true, plays: (n) => n === LOOP + l.id };
+        scheduleTrack(seg, run.cursorPos, to, track, inKind(l.xIn), outKind(l.xOut));
       }
       scheduleClicks(run.cursorPos, to);
       run.anchors.push({ ctx: run.cursorCtx, pos: run.cursorPos, end: to });
@@ -458,7 +488,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
   async function envelopes(rate = 100, prefix = "") {
     const out = new Map();
     for (const [name, buf] of [...buffers]) {
-      if (isGuest(name) !== (prefix === GUEST)) continue;
+      if (deckOf(name) !== prefix) continue;
       const hop = Math.max(1, Math.round(buf.sampleRate / rate));
       const n = Math.ceil(buf.length / hop);
       const env = new Float32Array(n);
@@ -484,6 +514,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
 
   return {
     load,
+    loadLoop,
     unload,
     play,
     pause,
@@ -499,6 +530,11 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     isPlaying: () => playing,
     duration: () => total,
     stems: () => [...buffers.keys()],
+    /** One channel of a stem as it is loaded, or null: { data, sampleRate }. */
+    samples: (name) => {
+      const buf = buffers.get(name);
+      return buf ? { data: buf.getChannelData(0), sampleRate: buf.sampleRate } : null;
+    },
     bufferDuration: () => Math.max(0, ...[...buffers.values()].map((b) => b.duration)),
     destroy() {
       pause();

@@ -21,6 +21,7 @@ steady tempo both songs play from stems conformed to it (app/pipeline/steady.py)
 so every bar is the same length and the two stay in time. A clip's `over` says
 which of the second song's stems play over it, and from where. Clips keep their
 bar numbers either way: `steady_starts` counts the same bars as `bar_starts`.
+A clip can also have sound loops (app/core/loops.py) going round under it.
 
 Remixes are kept in `jobs/<id>/remixes.json`, not metadata.json: the pipeline
 rewrites metadata.json whole when a run finishes, and only knows the fields it
@@ -73,6 +74,8 @@ MAX_STEADY_BPM = 300.0
 MAX_SEMITONES = 6
 # How far the second song can be slid against the first, either way.
 MAX_NUDGE_MS = 500
+MAX_CLIP_LOOPS = 8
+MAX_REMIX_LOOPS = 64
 # A clip's place in the second song, in beats past `from_bar`.
 MAX_SKIP_BEATS = 40000.0
 
@@ -286,6 +289,23 @@ def clean_over(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def clean_loops(raw: Any) -> list[str]:
+    """The sound loops (app/core/loops.py) playing under a clip, by id, each once."""
+    ids = [x for x in raw if isinstance(x, str)] if isinstance(raw, list) else []
+    return [x for x in dict.fromkeys(ids) if JOB_ID_RE.match(x)][:MAX_CLIP_LOOPS]
+
+
+def clean_loop_mix(raw: Any) -> dict[str, dict[str, Any]]:
+    """`clean_mix` for loops: a level and a mute for each loop's id."""
+    out: dict[str, dict[str, Any]] = {}
+    for key, entry in list(raw.items())[:MAX_REMIX_LOOPS] if isinstance(raw, dict) else []:
+        if isinstance(entry, dict) and isinstance(key, str) and JOB_ID_RE.match(key):
+            gain, mute = clean_gain_db(entry.get("gain_db")), entry.get("mute") is True
+            if gain or mute:
+                out[key] = {"gain_db": gain, "mute": mute}
+    return out
+
+
 def clean_clip(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -311,6 +331,7 @@ def clean_clip(raw: Any) -> dict[str, Any] | None:
         "fade_in": round(fade_in, 3),
         "fade_out": round(fade_out, 3),
         "over": clean_over(raw.get("over")),
+        "loops": clean_loops(raw.get("loops")),
     }
 
 
@@ -369,6 +390,9 @@ def clean_remix(raw: Any) -> dict[str, Any] | None:
         seen.add(clip["id"])
         clips.append(clip)
     bpm = clean_bpm(raw.get("bpm"))
+    if bpm is None:
+        # A loop repeats in whole beats, so it too needs a steady tempo.
+        clips = [{**c, "loops": []} for c in clips]
     return {
         "id": rid,
         "name": clean_text(raw.get("name"), NAME_MAX_CHARS) or "Remix",
@@ -378,6 +402,7 @@ def clean_remix(raw: Any) -> dict[str, Any] | None:
         "bpm": bpm,
         # Two songs only line up at a steady tempo, so without one there is no second song.
         "guest": clean_guest(raw.get("guest")) if bpm else None,
+        "loop_mix": clean_loop_mix(raw.get("loop_mix")),
         "created_at": _finite(raw.get("created_at"), 0.0),
         "updated_at": _finite(raw.get("updated_at"), 0.0),
     }
@@ -471,6 +496,20 @@ def cue_points(
         at += b - a
     rest = sorted(parts[1:], key=lambda p: p[1], reverse=True)[: limit - 1]
     return [(start, clip) for start, _, clip in sorted(parts[:1] + rest, key=lambda p: p[0])]
+
+
+def loop_runs(clips: list[dict[str, Any]], loop_id: str) -> list[tuple[int, int]]:
+    """Where a loop plays: runs [i, j) of neighbouring clips that have it. It
+    starts from its beginning at each run and goes round until the run ends."""
+    runs: list[tuple[int, int]] = []
+    for i, clip in enumerate(clips):
+        if loop_id not in clip.get("loops", []):
+            continue
+        if runs and runs[-1][1] == i:
+            runs[-1] = (runs[-1][0], i + 1)
+        else:
+            runs.append((i, i + 1))
+    return runs
 
 
 # ─── Storage ──────────────────────────────────────────────────

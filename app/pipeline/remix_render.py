@@ -34,7 +34,7 @@ from typing import Any
 
 import numpy as np
 
-from app.core.arrangement import clip_spans
+from app.core.arrangement import clip_spans, loop_runs
 from app.core.config import STEM_NAMES, TIMEOUT_FFMPEG, ffmpeg_executable
 from app.core.stem_files import stem_path
 
@@ -138,6 +138,14 @@ def over_start(over: dict[str, Any], starts: list[float], bpm: float, nudge_ms: 
     return starts[bar] + over["skip"] * 60.0 / bpm - nudge_ms / 1000.0
 
 
+def repeat(audio: np.ndarray, period: float, start: int, count: int) -> np.ndarray:
+    """`count` samples of the loop going round every `period` samples, from
+    sample `start` of its first pass (which can be before it)."""
+    at = np.arange(start, start + count)
+    turn = np.floor(at / period)
+    return audio[np.clip(np.round(at - turn * period).astype(int), 0, len(audio) - 1)]
+
+
 def render(
     load_stem: Callable[[str], np.ndarray | None],
     stems: list[str],
@@ -145,12 +153,14 @@ def render(
     remix: dict[str, Any],
     sr: int = SAMPLE_RATE,
     guest: Deck | None = None,
+    loops: dict[str, tuple[np.ndarray, float]] | None = None,
 ) -> np.ndarray:
     """The remix as float32 stereo, shape (samples, 2).
 
     `load_stem(name)` returns a stem as (samples, 2) float32 at `sr`, or None
     when the song has no such stem. `starts` is the bar grid from
-    arrangement.bar_starts.
+    arrangement.bar_starts. `loops` maps a sound loop's id to one pass of it
+    and how long that is in seconds.
     """
     clips = remix["clips"]
     if not clips:
@@ -228,6 +238,27 @@ def render(
     _add_stems(out, load_stem, stems, remix.get("mix", {}), pieces)
     if guest is not None and over_pieces:
         _add_stems(out, guest.load_stem, guest.stems, remix["guest"]["mix"], over_pieces)
+
+    ats = [0, *np.cumsum(lengths).tolist()]
+    for loop_id, (audio, seconds) in (loops or {}).items():
+        setting = remix.get("loop_mix", {}).get(loop_id, {})
+        level = 0.0 if setting.get("mute") else _db_to_gain(setting.get("gain_db", 0.0))
+        for first, end in loop_runs(clips, loop_id):
+            for i in range(first, end):
+                pre = widths[i - 1] if i > 0 else 0
+                post = widths[i] if i < last else 0
+                env = _clip_envelope(
+                    clips[i],
+                    lengths[i],
+                    pre,
+                    post,
+                    lengths[i] / max(1, clips[i]["to_bar"] - clips[i]["from_bar"]),
+                    cut_in=i == first,
+                    cut_out=i == end - 1,
+                )
+                at = ats[i] - pre
+                piece = repeat(audio, seconds * sr, at - ats[first], len(env))
+                out[at : at + len(env)] += piece * (env * level)[:, None]
 
     peak = float(np.abs(out).max()) if len(out) else 0.0
     if peak > 1.0:

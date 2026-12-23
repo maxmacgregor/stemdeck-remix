@@ -187,6 +187,7 @@ export function clampBars(clip, starts) {
  * With a second song (`guest`: { jobId, starts, bpm, nudge }, `nudge` in seconds) each item also has
  * `over`: { srcStart, gridStart, stems, gain, xIn, xOut }, what it plays from that song, or
  * null. Its joins are judged on its own, as remix_render.render does.
+ * `loops` is the same for the sound loops under it: { id, srcStart, xIn, xOut }.
  */
 export function layout(clips, starts, guest = null) {
   const items = [];
@@ -208,6 +209,18 @@ export function layout(clips, starts, guest = null) {
     if (a) a.xOut = overCut;
     if (b) b.xIn = overCut;
   }
+  // A loop starts at the first of a run of neighbours that have it, and goes round until the last.
+  items.forEach((it, i) => {
+    it.loops = (it.clip.loops || []).map((id) => {
+      const before = items[i - 1]?.loops.find((l) => l.id === id);
+      return {
+        id,
+        srcStart: before ? before.srcStart + items[i - 1].len : 0,
+        xIn: !before,
+        xOut: !(items[i + 1]?.clip.loops || []).includes(id),
+      };
+    });
+  });
   return { items, total: at };
 }
 
@@ -251,7 +264,7 @@ function sameOver(a, b) {
  * What the player schedules: the layout with neighbours that join seamlessly
  * (same place in the song, same mutes and level, no fade across the join)
  * merged, so they play from one source with nothing at the join at all.
- * Each segment: { at, len, srcStart, mute: string[], gain, fadeIn, fadeOut, xIn, xOut, over }.
+ * Each segment: { at, len, srcStart, mute: string[], gain, fadeIn, fadeOut, xIn, xOut, over, loops }.
  */
 export function segments(lay) {
   const out = [];
@@ -268,15 +281,18 @@ export function segments(lay) {
       xIn: it.xIn,
       xOut: it.xOut,
       over: it.over && { ...it.over },
+      loops: it.loops.map((l) => ({ ...l })),
     };
     const prev = out[out.length - 1];
     if (prev && !it.xIn && prev.fadeOut === 0 && seg.fadeIn === 0
         && prev.gain === seg.gain && sameMutes(prev.mute, seg.mute)
-        && sameOver(prev.over, seg.over)) {
+        && sameOver(prev.over, seg.over)
+        && prev.loops.length === seg.loops.length && seg.loops.every((l) => !l.xIn)) {
       prev.len += seg.len;
       prev.fadeOut = seg.fadeOut;
       prev.xOut = seg.xOut;
       if (prev.over) prev.over.xOut = seg.over.xOut;
+      for (const l of prev.loops) l.xOut = seg.loops.find((x) => x.id === l.id).xOut;
       continue;
     }
     out.push(seg);
@@ -307,6 +323,7 @@ export function makeClip(fields) {
     fade_in: 0,
     fade_out: 0,
     over: null,
+    loops: [],
     ...fields,
   };
 }
@@ -616,7 +633,36 @@ export function layOver(clips, ids, { jobId, part, stems, fromBar }, beatsBetwee
  * Whether a clip plays the second song and nothing of the first
  * (arrangement.is_guest_clip): a section brought in from it by guestClips.
  */
-export const isGuestClip = (c) => !!c.over && c.over.stems.length > 1 && STEM_ORDER.every((s) => c.mute.includes(s));
+export const isGuestClip = (c) => !!c.over && c.over.stems.length > 1 && isSilenced(c);
+
+/** The bars that are sure to be one bar long: the first and last can be longer (steadyStarts). */
+function wholeBars(starts) {
+  const n = barCount(starts);
+  return n >= 3 ? [1, n - 1] : [0, n];
+}
+
+/** Which bar of the first song a clip that mutes all of it should name, for `len` bars after bar `after`. */
+function carrierStart(starts, len, after) {
+  const [lo, hi] = wholeBars(starts);
+  return after >= lo && after + len <= hi ? after : lo + Math.max(0, (hi - lo - len) >> 1);
+}
+
+/** Whether a clip plays nothing of the first song. */
+export const isSilenced = (c) => STEM_ORDER.every((s) => c.mute.includes(s));
+
+/** A loop on its own for `bars` bars (fewer in a very short song), as a clip. See guestClips for `after`. */
+export function loopClip(loop, bars, starts, after = 0) {
+  const [lo, hi] = wholeBars(starts);
+  const len = Math.min(bars, hi - lo);
+  const from = carrierStart(starts, len, after);
+  return makeClip({ label: loop.name, from_bar: from, to_bar: from + len, mute: [...STEM_ORDER], loops: [loop.id] });
+}
+
+/** Put loop `id` under the clips in `ids`, or take it out from under them. */
+export const addLoop = (clips, ids, id) => clips.map((c) => (
+  ids.includes(c.id) && !(c.loops || []).includes(id) ? { ...c, loops: [...(c.loops || []), id] } : c));
+export const removeLoop = (clips, ids, id) => clips.map((c) => (
+  ids.includes(c.id) ? { ...c, loops: (c.loops || []).filter((x) => x !== id) } : c));
 
 /**
  * Bars [from, to) of the second song as clips of their own. A clip always names
@@ -627,12 +673,10 @@ export const isGuestClip = (c) => !!c.over && c.over.stems.length > 1 && STEM_OR
  * `guestStarts` and `starts` are both songs' steady bar lines at `bpm`.
  */
 export function guestClips({ jobId, stems, from, to, label, color }, { starts, guestStarts, bpm, after = 0 }) {
-  const n = barCount(starts);
-  // The first and last bars can be longer than the rest (steadyStarts).
-  const [lo, hi] = n >= 3 ? [1, n - 1] : [0, n];
   const beatsBetween = beatCounter(starts, bpm);
+  const [lo, hi] = wholeBars(starts);
   let left = Math.max(1, Math.round(beatCounter(guestStarts, bpm)(from, to) / beatsBetween(lo, lo + 1)));
-  let at = after >= lo && after + left <= hi ? after : lo + Math.max(0, (hi - lo - left) >> 1);
+  let at = carrierStart(starts, left, after);
   let skip = 0;
   const out = [];
   while (left > 0) {
