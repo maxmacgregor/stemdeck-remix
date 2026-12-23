@@ -239,6 +239,15 @@ function overAt(clip, guest) {
   };
 }
 
+/** Where each one-shot sounds in the remix: { id, t, clipId, index }. One trimmed out of its clip doesn't. */
+export function remixShots(lay, bpm) {
+  if (!bpm) return [];
+  return lay.items.flatMap((it) => (it.clip.shots || [])
+    .map((s, index) => ({ id: s.id, clipId: it.clip.id, index, off: (s.at * 60) / bpm }))
+    .filter((s) => s.off >= 0 && s.off < it.len - 1e-6)
+    .map(({ off, ...s }) => ({ ...s, t: it.at + off })));
+}
+
 /** The layout item playing at remix time `t` (the last one at the very end). */
 export function itemAt(lay, t) {
   const { items } = lay;
@@ -324,6 +333,7 @@ export function makeClip(fields) {
     fade_out: 0,
     over: null,
     loops: [],
+    shots: [],
     ...fields,
   };
 }
@@ -435,6 +445,12 @@ export function shiftOver(over, from, to, beatsBetween) {
   return { ...over, skip: Math.round((over.skip + beatsBetween(from, to)) * 1000) / 1000 };
 }
 
+/** The one-shots of a clip whose start has moved from bar `from` to bar `to`: where they were in the music. */
+export function shiftShots(shots, from, to, beatsBetween) {
+  const by = beatsBetween(from, to);
+  return (shots || []).map((s) => ({ ...s, at: Math.round((s.at - by) * 1000) / 1000 }));
+}
+
 /** Beats between two bars on the bar lines `starts`, at `bpm`. */
 export const beatCounter = (starts, bpm) => (from, to) => {
   const at = (bar) => starts[Math.max(0, Math.min(starts.length - 1, bar))];
@@ -451,6 +467,10 @@ export function splitClip(clips, id, bar, beatsBetween = FOUR_BEAT_BARS) {
   if (!(bar > c.from_bar && bar < c.to_bar)) return null;
   const left = { ...c, mute: [...c.mute], to_bar: bar, fade_out: 0 };
   const right = { ...c, mute: [...c.mute], id: newClipId(), from_bar: bar, fade_in: 0, over: shiftOver(c.over, c.from_bar, bar, beatsBetween) };
+  // Each one-shot goes with the half it sounds in.
+  const cut = beatsBetween(c.from_bar, bar);
+  left.shots = (c.shots || []).filter((s) => s.at < cut);
+  right.shots = shiftShots((c.shots || []).filter((s) => s.at >= cut), c.from_bar, bar, beatsBetween);
   left.fade_in = Math.min(left.fade_in, bar - left.from_bar);
   right.fade_out = Math.min(right.fade_out, right.to_bar - bar);
   const next = [...clips];
@@ -664,6 +684,20 @@ export const addLoop = (clips, ids, id) => clips.map((c) => (
 export const removeLoop = (clips, ids, id) => clips.map((c) => (
   ids.includes(c.id) ? { ...c, loops: (c.loops || []).filter((x) => x !== id) } : c));
 
+/** Play sound `id` once, `at` beats into clip `clipId`. */
+export const addShot = (clips, clipId, id, at) => clips.map((c) => (
+  c.id === clipId ? { ...c, shots: [...(c.shots || []), { id, at }].sort((a, b) => a.at - b.at) } : c));
+export const removeShot = (clips, clipId, index) => clips.map((c) => (
+  c.id === clipId ? { ...c, shots: (c.shots || []).filter((_, i) => i !== index) } : c));
+
+/** Where loop `id` has become a one-shot: played once at the start of each stretch it went round in. */
+export const loopToShots = (clips, id) => clips.map((c, i) => {
+  if (!(c.loops || []).includes(id)) return c;
+  const loops = c.loops.filter((x) => x !== id);
+  const started = (clips[i - 1]?.loops || []).includes(id);
+  return { ...c, loops, shots: started ? c.shots || [] : [{ id, at: 0 }, ...(c.shots || [])] };
+});
+
 /**
  * Bars [from, to) of the second song as clips of their own. A clip always names
  * bars of the first song, so these name some to set their length, all muted.
@@ -719,6 +753,16 @@ export function keyShift(host, guest) {
   if (a == null || b == null) return null;
   const up = (a - b + 12) % 12;
   return up > 6 ? up - 12 : up;
+}
+
+/**
+ * How far to turn the second song up or down, in dB, for it to be as loud as
+ * the first, or null if either's loudness (LUFS) is unknown. A swapped vocal
+ * then sits over the new instrumental about as it did over its own.
+ */
+export function loudnessMatch(host, guest) {
+  if (!Number.isFinite(host) || !Number.isFinite(guest)) return null;
+  return Math.max(-12, Math.min(12, Math.round((host - guest) * 2) / 2));
 }
 
 /**
@@ -797,7 +841,9 @@ export function recount(clips, from, to) {
     const a = Math.min(n - 1, bar(c.from_bar));
     const b = Math.max(a + 1, bar(c.to_bar));
     const scale = (b - a) / Math.max(1, c.to_bar - c.from_bar);
-    return { ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * scale, fade_out: c.fade_out * scale };
+    // Twice the bars is twice the beats, with as many in each bar as before.
+    const shots = (c.shots || []).map((s) => ({ ...s, at: Math.round(s.at * scale * 1000) / 1000 }));
+    return { ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * scale, fade_out: c.fade_out * scale, shots };
   });
 }
 

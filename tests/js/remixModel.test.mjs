@@ -51,6 +51,12 @@ import {
   updateClip,
   recount,
   recountOver,
+  addShot,
+  loopToShots,
+  loudnessMatch,
+  remixShots,
+  removeShot,
+  shiftShots,
 } from "../../static/js/remix/remixModel.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -441,6 +447,42 @@ test("clips stay on the same music when the beats are counted again", () => {
   const over = { job_id: "ffffffffffff", from_bar: 2, skip: 0, stems: ["vocals"], gain_db: 0 };
   const [laid, plain] = recountOver([{ ...clips[0], over }, clips[1]], slow, fast);
   assert.deepEqual([laid.over.from_bar, laid.from_bar, plain], [4, 1, clips[1]]);
+});
+
+test("one-shots move with their clip, split with it, and are heard only inside it", () => {
+  const id = "aaaaaaaaaaaa";
+  const starts = [0, 2, 4, 6, 8]; // 120 BPM
+  const count = beatCounter(starts, 120);
+  const [first, second] = [makeClip({ from_bar: 2, to_bar: 4 }), makeClip({ from_bar: 0, to_bar: 1 })];
+  let clips = addShot(addShot([first, second], first.id, id, 5), first.id, id, 1);
+  const heard = (list) => remixShots(layout(list, starts), 120).map((s) => s.t);
+  assert.deepEqual(heard(clips), [0.5, 2.5]);
+  assert.deepEqual(heard([clips[1], clips[0]]), [2.5, 4.5]);
+  const split = splitClip(clips, first.id, 3, count).clips;
+  assert.deepEqual(split.map((c) => c.shots.map((s) => s.at)), [[1], [1], []]);
+  assert.deepEqual(heard(split), [0.5, 2.5]);
+
+  // Trimmed out and back in again, it is where it was.
+  const c = clips[0];
+  const cut = { ...c, from_bar: 3, shots: shiftShots(c.shots, 2, 3, count) };
+  assert.deepEqual(heard([cut]), [0.5]);
+  assert.deepEqual(shiftShots(cut.shots, 3, 2, count), c.shots);
+  assert.deepEqual(remixShots(layout(clips, starts), null), []);
+  clips = removeShot(clips, first.id, 0);
+  assert.deepEqual(heard(clips), [2.5]);
+});
+
+test("a loop that becomes a one-shot plays once at the start of each run", () => {
+  const id = "aaaaaaaaaaaa";
+  const on = () => makeClip({ from_bar: 0, to_bar: 1, loops: [id] });
+  const out = loopToShots([on(), on(), makeClip({ from_bar: 0, to_bar: 1 }), on()], id);
+  assert.deepEqual(out.map((c) => [c.loops.length, c.shots.length]), [[0, 1], [0, 0], [0, 0], [0, 1]]);
+});
+
+test("the second song is matched in loudness, within reason", () => {
+  assert.equal(loudnessMatch(-8.2, -11), 3);
+  assert.equal(loudnessMatch(-20, -5), -12);
+  assert.equal(loudnessMatch(-8, null), null);
 });
 
 console.log(`remixModel: ${passed} passed`);

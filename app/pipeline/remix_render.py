@@ -146,6 +146,17 @@ def repeat(audio: np.ndarray, period: float, start: int, count: int) -> np.ndarr
     return audio[np.clip(np.round(at - turn * period).astype(int), 0, len(audio) - 1)]
 
 
+def _add_shot(out: np.ndarray, audio: np.ndarray, at: int, level: float, fade: int) -> None:
+    """A sound played once from sample `at`. It rings on over whatever follows,
+    and is faded where the remix ends before it does."""
+    count = min(len(audio), len(out) - at)
+    piece = audio[:count] * level
+    if count < len(audio):
+        n = min(fade, count)
+        piece[count - n :] *= np.linspace(1.0, 0.0, n, dtype=np.float32)[:, None]
+    out[at : at + count] += piece
+
+
 def render(
     load_stem: Callable[[str], np.ndarray | None],
     stems: list[str],
@@ -154,13 +165,15 @@ def render(
     sr: int = SAMPLE_RATE,
     guest: Deck | None = None,
     loops: dict[str, tuple[np.ndarray, float]] | None = None,
+    guard: bool = True,
 ) -> np.ndarray:
     """The remix as float32 stereo, shape (samples, 2).
 
     `load_stem(name)` returns a stem as (samples, 2) float32 at `sr`, or None
     when the song has no such stem. `starts` is the bar grid from
     arrangement.bar_starts. `loops` maps a sound loop's id to one pass of it
-    and how long that is in seconds.
+    and how long that is in seconds, 0 for a one-shot. `guard` turns the whole
+    remix down when it would clip.
     """
     clips = remix["clips"]
     if not clips:
@@ -225,6 +238,7 @@ def render(
                 cut_out=i < last and over_cut(i),
             )
             env *= _db_to_gain(clip["over"]["gain_db"])
+            env *= _db_to_gain(remix["guest"].get("gain_db", 0.0))
             # Carrying on, it is read from the very next sample: rounding each
             # clip's start on its own could slip one, and comb the crossfade.
             if i == 0 or over_cut(i - 1):
@@ -243,7 +257,7 @@ def render(
     for loop_id, (audio, seconds) in (loops or {}).items():
         setting = remix.get("loop_mix", {}).get(loop_id, {})
         level = 0.0 if setting.get("mute") else _db_to_gain(setting.get("gain_db", 0.0))
-        for first, end in loop_runs(clips, loop_id):
+        for first, end in loop_runs(clips, loop_id) if seconds > 0 else ():
             for i in range(first, end):
                 pre = widths[i - 1] if i > 0 else 0
                 post = widths[i] if i < last else 0
@@ -260,7 +274,13 @@ def render(
                 piece = repeat(audio, seconds * sr, at - ats[first], len(env))
                 out[at : at + len(env)] += piece * (env * level)[:, None]
 
-    peak = float(np.abs(out).max()) if len(out) else 0.0
+        for i, clip in enumerate(clips):
+            for shot in clip.get("shots", ()):
+                offset = int(round(shot["at"] * 60.0 / remix["bpm"] * sr))
+                if shot["id"] == loop_id and 0 <= offset < lengths[i]:
+                    _add_shot(out, audio, ats[i] + offset, level, half)
+
+    peak = float(np.abs(out).max()) if guard and len(out) else 0.0
     if peak > 1.0:
         out *= PEAK_CEILING / peak
     return out
@@ -292,6 +312,31 @@ def decode_stem(path: Path, sr: int = SAMPLE_RATE, filters: str = "") -> np.ndar
         timeout=TIMEOUT_FFMPEG,
     ).stdout
     return np.frombuffer(raw, np.float32).reshape(-1, 2)
+
+
+def filtered(audio: np.ndarray, filters: str, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Audio put through ffmpeg `filters`, as decode_stem does with a file."""
+    raw = ["-f", "f32le", "-ar", str(sr), "-ac", "2"]
+    out = subprocess.run(  # noqa: S603 -- list args, no shell, trusted ffmpeg
+        [
+            ffmpeg_executable(),
+            "-nostdin",
+            "-v",
+            "error",
+            *raw,
+            "-i",
+            "-",
+            "-af",
+            filters,
+            *raw,
+            "-",
+        ],
+        input=np.ascontiguousarray(audio, dtype=np.float32).tobytes(),
+        capture_output=True,
+        check=True,
+        timeout=TIMEOUT_FFMPEG,
+    ).stdout
+    return np.frombuffer(out, np.float32).reshape(-1, 2)
 
 
 def song_stems(stems_dir: Path) -> list[str]:

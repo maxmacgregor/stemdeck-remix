@@ -9,6 +9,18 @@ import { JOB_ID, SIBLING_JOB_ID } from "./helpers.mjs";
 
 const loaded = (page) => expect(page.locator("#rxLoading")).toBeHidden({ timeout: 30_000 });
 
+/** A 16-bit mono WAV of a tone. */
+function tone(seconds) {
+  const n = Math.round(44100 * seconds);
+  const pcm = Buffer.alloc(44 + 2 * n);
+  pcm.write("RIFF", 0); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write("WAVEfmt ", 8);
+  pcm.writeUInt32LE(16, 16); pcm.writeUInt16LE(1, 20); pcm.writeUInt16LE(1, 22);
+  pcm.writeUInt32LE(44100, 24); pcm.writeUInt32LE(88200, 28); pcm.writeUInt16LE(2, 32); pcm.writeUInt16LE(16, 34);
+  pcm.write("data", 36); pcm.writeUInt32LE(2 * n, 40);
+  for (let i = 0; i < n; i++) pcm.writeInt16LE(Math.round(6000 * Math.sin(i / 20)), 44 + 2 * i);
+  return pcm;
+}
+
 async function openWithSecondSong(page) {
   await page.goto(`/remix.html?job=${JOB_ID}`);
   await loaded(page);
@@ -106,18 +118,44 @@ test.describe("remix: a second song", () => {
     await expect(bpm).toHaveText(before);
   });
 
+  test("a one-shot is dropped on a beat, and the remix is kept as stems and as a song", async ({ page, request }) => {
+    await page.goto(`/remix.html?job=${JOB_ID}`);
+    await loaded(page);
+    await page.locator("#rxNew").click();
+    await loaded(page);
+    await page.locator("#rxLoopFile").setInputFiles({ name: "Air horn.wav", mimeType: "audio/wav", buffer: tone(0.5) });
+    const chip = page.locator(".rx-loop-chip", { hasText: "Air horn" });
+    const from = await chip.boundingBox();
+    const to = await page.locator(".rx-clip").first().boundingBox();
+    await page.mouse.move(from.x + 10, from.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(to.x + 30, to.y + 60, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.locator(".rx-shot")).toHaveText("Air horn", { timeout: 30_000 });
+    await expect(page.locator("#rxSave")).toHaveText("Saved");
+
+    const id = await page.locator("#rxRemixSelect").inputValue();
+    expect((await request.get(`/api/jobs/${JOB_ID}/remixes/${id}/stems.zip`)).status()).toBe(200);
+    const made = page.waitForResponse((r) => r.url().endsWith("/song"));
+    await page.locator("#rxExport").click();
+    await page.locator("#rxToLibrary").click();
+    const { job_id: song } = await (await made).json();
+    await expect(page.locator("#rxToast")).toContainText("in your library");
+    await page.goto(`/remix.html?job=${song}`);
+    await loaded(page);
+    await expect(page.locator(".rx-clip").first()).toBeVisible();
+
+    await request.delete(`/api/jobs/${song}`);
+    for (const loop of await (await request.get("/api/loops")).json()) await request.delete(`/api/loops/${loop.id}`);
+  });
+
   test("a sound loop is brought in, put under a clip, and exported for rekordbox", async ({ page, request }) => {
     await page.goto(`/remix.html?job=${JOB_ID}`);
     await loaded(page);
     await page.locator("#rxNew").click();
     await loaded(page);
-    // Two seconds of a 16-bit mono tone: four beats at the song's 120 BPM.
-    const pcm = Buffer.alloc(44 + 2 * 88200);
-    pcm.write("RIFF", 0); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write("WAVEfmt ", 8);
-    pcm.writeUInt32LE(16, 16); pcm.writeUInt16LE(1, 20); pcm.writeUInt16LE(1, 22);
-    pcm.writeUInt32LE(44100, 24); pcm.writeUInt32LE(88200, 28); pcm.writeUInt16LE(2, 32); pcm.writeUInt16LE(16, 34);
-    pcm.write("data", 36); pcm.writeUInt32LE(2 * 88200, 40);
-    for (let i = 0; i < 88200; i++) pcm.writeInt16LE(Math.round(6000 * Math.sin(i / 20)), 44 + 2 * i);
+    // Four beats at the song's 120 BPM.
+    const pcm = tone(2);
     await page.locator("#rxLoopFile").setInputFiles({ name: "Tone 120bpm.wav", mimeType: "audio/wav", buffer: pcm });
     await expect(page.locator(".rx-loop-chip")).toHaveText("Tone 120bpm");
 

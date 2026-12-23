@@ -248,10 +248,12 @@ script.
   count in place: half, double, tapped or typed (then fitted to the drums), slid, or bar 1 moved.
   It saves the same correction as the studio's grid editor, and clips stay on the same music
   (`static/js/remix/beatFix.js`, `recount`, `POST /api/jobs/{id}/tempo`).
+- Done: the second song is turned up or down as a whole to be as loud as the first, by LUFS
+  (`guest.gain_db`, `loudnessMatch`), when it is added or on **Match loudness** in the mixer.
 - Done: a rekordbox export (`app/pipeline/rekordbox.py`): a WAV in the `rekordbox` folder and
   `stemdeck.xml` beside it, with cues and beat grid. Not yet opened in rekordbox.
-- Not yet: a steady tempo more than 25% from a song's own, matching the two songs' loudness,
-  and cue points for Traktor.
+- Not yet: a steady tempo more than 25% from a song's own and
+  cue points for Traktor.
 
 ### 6. Sound loops: first pass done
 
@@ -259,9 +261,21 @@ script.
   repeated under the clips that name them (`clip.loops`), with a level each (`loop_mix`). They
   belong to the library, not to a song. Their length comes from a tempo in the file name, or the
   power of two nearest the remix's tempo, and can be changed.
-- Not yet: moving a loop's key, and one-shot sounds that play once.
+- Done: a loop is moved to the song's key. Its own comes from the file name or, for one with held
+  notes, is detected (`loop_audio.detect_key`); drums are left alone. The move belongs to the remix
+  (`loop_mix[id].semitones`) and can be changed.
+- Done: one-shots, sounds of 0 beats that play once from a beat of a clip (`clip.shots`, `at` in
+  beats) and ring on past its end. They move, split and trim with the clip.
+- Not yet: levelling a loop to the song by itself, and lining a riser up by its end.
 
-### 7. Later ideas
+### 7. Getting a remix out: done
+
+- WAV, MP3 and rekordbox (above), and a zip of stems that line up and add up to the remix
+  (`app/pipeline/remix_stems.py`).
+- **New song** saves the remix in the library as a song of its own, with stems, beat grid and
+  sections, so it can be remixed or used as a second song. Loops and one-shots go in its Other stem.
+
+### 8. Later ideas
 
 - Export a remix as a REAPER project with the clips already cut and placed (StemDeck can
   already export stems as a REAPER project).

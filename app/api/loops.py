@@ -2,9 +2,9 @@
 
 GET    /api/loops                       every loop, newest first
 POST   /api/loops                       bring one in: multipart `file`, and `bpm`, the remix's tempo
-PATCH  /api/loops/{id}                  rename it, or say how many beats it has
+PATCH  /api/loops/{id}                  rename it, or say how many beats it has (0: a one-shot) or its key
 DELETE /api/loops/{id}
-GET    /api/loops/{id}/at/{bpm}.flac    one pass of it at a tempo
+GET    /api/loops/{id}/at/{bpm}.flac    one pass of it at a tempo, `?semitones=` from its key
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -24,6 +24,7 @@ from starlette.datastructures import UploadFile
 
 from app.core import arrangement, loops
 from app.pipeline import loop_audio
+from app.pipeline.audio_encoders import transpose_export
 from app.pipeline.grid_lock import LockError
 from app.pipeline.remix_render import SAMPLE_RATE, decode_stem
 
@@ -36,7 +37,9 @@ MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 class LoopPatch(BaseModel):
     name: str | None = Field(default=None, max_length=200)
-    beats: int | None = Field(default=None, ge=1, le=loops.MAX_BEATS)
+    beats: int | None = Field(default=None, ge=0, le=loops.MAX_BEATS)
+    key: Literal[loops.KEYS] | None = None
+    scale: Literal[loops.SCALES] | None = None
 
 
 def _loop(loop_id: str) -> dict[str, Any]:
@@ -89,7 +92,15 @@ def _add(file: UploadFile, bpm: float) -> dict:
         raise HTTPException(
             status_code=422, detail=f"a loop can be up to {loops.MAX_SECONDS / 60:g} minutes long"
         )
-    loop = loops.new(name, *loops.guess_beats(name, seconds, bpm))
+    beats, length = loops.guess_beats(name, seconds, bpm)
+    key = loops.guess_key(name)
+    if key is None and beats:
+        try:
+            key = loop_audio.detect_key(audio)
+        except Exception:
+            # Only a starting point: the loop plays in its own key without one.
+            logger.warning("could not find a loop's key", exc_info=True)
+    loop = loops.new(name, beats, length, key)
     folder = loops.LOOPS_DIR / loop["id"]
     try:
         sf.write(
@@ -111,7 +122,11 @@ def _add(file: UploadFile, bpm: float) -> dict:
 def change_loop(loop_id: str, body: LoopPatch) -> dict:
     loop = _loop(loop_id)
     loop["name"] = arrangement.clean_text(body.name, loops.NAME_MAX_CHARS) or loop["name"]
-    loop["beats"] = body.beats or loop["beats"]
+    if body.beats is not None:
+        loop["beats"] = body.beats
+    if "key" in body.model_fields_set:
+        loop["key"] = body.key
+        loop["scale"] = (body.scale or "Major") if body.key else None
     loops.save(loop)
     return loop
 
@@ -124,12 +139,18 @@ def delete_loop(loop_id: str) -> dict:
 
 
 @router.get("/{loop_id}/at/{bpm}.flac")
-def get_loop_audio(loop_id: str, bpm: float) -> FileResponse:
+def get_loop_audio(loop_id: str, bpm: float, semitones: int = 0) -> FileResponse:
     loop = _loop(loop_id)
     if not arrangement.MIN_STEADY_BPM <= bpm <= arrangement.MAX_STEADY_BPM:
         raise HTTPException(status_code=422, detail="that tempo is out of range")
+    if abs(semitones) > arrangement.MAX_SEMITONES:
+        raise HTTPException(status_code=422, detail="that key change is out of range")
+    if semitones and transpose_export() is not True:
+        raise HTTPException(
+            status_code=422, detail="this ffmpeg build cannot change key (no rubberband filter)"
+        )
     try:
-        path = loop_audio.prepare(loop, bpm)
+        path = loop_audio.prepare(loop, bpm, semitones)
     except LockError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     # The address stays the same when the loop's beats change, so ask each time.

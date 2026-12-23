@@ -17,7 +17,8 @@
 // sound and from where, with joins of its own.
 //
 // Sound loops are held as LOOP + their id ("l:0123456789ab") and go round from
-// where a segment's `loops` say.
+// where a segment's `loops` say. A one-shot is held the same way and played once
+// from each of the timeline's `shots`, over whatever clips follow.
 //
 // Graph, per stem:  source -> clip gain (level, fades) -> join gain (crossfade)
 //                   -> run gain (one per play, to stop cleanly) -> stem bus
@@ -78,6 +79,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
 
   let segs = [];
   let clicks = []; // { t, strong } in timeline seconds
+  let shots = []; // { t, id } in timeline seconds
   let total = 0;
   let loop = null; // { start, end } in timeline seconds
   let stopAt = null;
@@ -123,7 +125,7 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     applyBus(name);
   }
 
-  /** Load a sound loop, one pass of it `seconds` long. Heard from the next setTimeline. */
+  /** Load a sound loop, one pass of it `seconds` long (0 for a one-shot). Heard from the next setTimeline. */
   async function loadLoop(id, url, seconds) {
     const res = await fetch(url);
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
@@ -303,6 +305,39 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     }
   }
 
+  /**
+   * The one-shots that start in [from, to), and at the start of a run those still
+   * ringing at `from`. Each is cut, with a short fade, where playback will stop.
+   */
+  function scheduleShots(from, to) {
+    for (const s of shots) {
+      const buf = buffers.get(LOOP + s.id);
+      const out = run.stemGains.get(LOOP + s.id);
+      if (!buf || !out || s.t >= to - 1e-9) continue;
+      const late = Math.max(0, from - s.t);
+      if (late > 0 && !run.first) continue;
+      const room = limitPos() - Math.max(s.t, from);
+      const left = buf.duration - late;
+      if (left <= 0.002) continue;
+      const at = Math.max(ctx.currentTime, run.cursorCtx + Math.max(0, s.t - from));
+      const dur = Math.min(left, room);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const g = ctx.createGain();
+      src.connect(g).connect(out);
+      if (late > 0) {
+        g.gain.setValueAtTime(0, at);
+        g.gain.linearRampToValueAtTime(1, at + START_FADE);
+      }
+      if (room < left && dur > START_FADE + H) {
+        g.gain.setValueAtTime(1, at + dur - H);
+        g.gain.linearRampToValueAtTime(0, at + dur);
+      }
+      src.start(at, late, dur);
+      run.sources.push({ src, ctxTo: at + dur });
+    }
+  }
+
   function scheduleAhead() {
     if (!run) return;
     const horizon = ctx.currentTime + LOOKAHEAD;
@@ -348,9 +383,10 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
         scheduleTrack(seg, run.cursorPos, to, guest, inKind(over.xIn), outKind(over.xOut));
       }
       for (const l of seg.loops || []) {
-        const track = { srcStart: l.srcStart, gain: 1, round: true, plays: (n) => n === LOOP + l.id };
+        const track = { srcStart: l.srcStart, gain: 1, round: true, plays: (n) => n === LOOP + l.id && loopSeconds.get(n) > 0 };
         scheduleTrack(seg, run.cursorPos, to, track, inKind(l.xIn), outKind(l.xOut));
       }
+      scheduleShots(run.cursorPos, to);
       scheduleClicks(run.cursorPos, to);
       run.anchors.push({ ctx: run.cursorCtx, pos: run.cursorPos, end: to });
       run.cursorCtx += to - run.cursorPos;
@@ -445,10 +481,11 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
   }
 
   /** Swap the timeline. Playing carries on from the same position. */
-  function setTimeline(nextSegs, nextTotal, { keepPosition = true, clicks: nextClicks = [] } = {}) {
+  function setTimeline(nextSegs, nextTotal, { keepPosition = true, clicks: nextClicks = [], shots: nextShots = [] } = {}) {
     const pos = keepPosition ? position() : 0;
     segs = nextSegs;
     clicks = nextClicks;
+    shots = nextShots;
     total = nextTotal;
     if (playing) {
       stopRun();

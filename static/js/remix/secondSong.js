@@ -126,8 +126,8 @@ export function createSecondSong(app) {
     if (!ready) return;
 
     const semis = st.guest.semitones;
-    el.key.textContent = semis ? `${signed(semis)} st` : "Original key";
-    el.key.title = keyText(st.song) ? `The song is in ${keyText(st.song)}` : "Key unknown";
+    el.key.textContent = `${signed(semis)} st`;
+    el.key.title = keyText(st.song) ? `How far it is moved. The song is in ${keyText(st.song)}` : "How far it is moved. Its key is unknown";
     el.nudge.value = String(st.guest.nudge_ms || 0);
     el.downbeat.textContent = String(st.guest.grid.downbeat + 1);
     const n = st.starts.length - 1;

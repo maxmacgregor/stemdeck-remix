@@ -38,7 +38,9 @@
           <div class="rx-menu hidden" id="rxExportMenu" role="menu">
             <button type="button" role="menuitem" data-ext="wav">WAV <span>lossless</span></button>
             <button type="button" role="menuitem" data-ext="mp3">MP3 <span>320 kbps</span></button>
+            <button type="button" role="menuitem" data-ext="zip">Stems <span>a WAV of each, zipped</span></button>
             <button type="button" role="menuitem" id="rxRekordbox">rekordbox <span>with cues and grid</span></button>
+            <button type="button" role="menuitem" id="rxToLibrary">New song <span>in your library</span></button>
           </div>
         </div>
       </header>
@@ -154,19 +156,25 @@
       <!-- Sound loops brought in by the user -->
       <section class="rx-panel rx-loops" id="rxLoops">
         <div class="rx-panel-head">
-          <h2>Loops</h2>
+          <h2>Loops &amp; sounds</h2>
           <div class="rx-loop-chips" id="rxLoopChips"></div>
-          <span class="rx-hint" id="rxLoopHint">Add a drum break or any sound of your own. It is matched to the remix's tempo and repeats under your clips.</span>
+          <span class="rx-hint" id="rxLoopHint">Add a drum break, a synth loop or a one-shot such as a horn. Loops are matched to the remix's tempo and key.</span>
           <div class="rx-guest-tools hidden" id="rxLoopTools">
             <label for="rxLoopBeats" title="How long the loop is, counted in beats. Change it if it plays at the wrong speed.">Length</label>
             <select id="rxLoopBeats" class="rx-select rx-select-sm"></select>
+            <label for="rxLoopKey" title="The key the sound is in. It is moved to fit the song's. Leave drums at No key.">Key</label>
+            <select id="rxLoopKey" class="rx-select rx-select-sm"></select>
+            <button class="rx-icon-btn rx-sm" id="rxLoopKeyDown" type="button" title="Down a semitone in this remix" aria-label="Sound down a semitone">−</button>
+            <span class="rx-loop-shift" id="rxLoopShift" title="How far it is moved in key in this remix"></span>
+            <button class="rx-icon-btn rx-sm" id="rxLoopKeyUp" type="button" title="Up a semitone in this remix" aria-label="Sound up a semitone">+</button>
+            <span class="rx-divider"></span>
             <button class="rx-btn rx-sm-text rx-primary" id="rxLoopLay" type="button" title="Repeat it under the selected clips">Put under clips</button>
             <button class="rx-btn rx-sm-text" id="rxLoopOwn" type="button" title="Add 8 bars of only this loop after the selected clip, or at the end">On its own</button>
             <button class="rx-btn rx-sm-text rx-danger" id="rxLoopDelete" type="button">Delete</button>
           </div>
           <span class="rx-spacer"></span>
           <input id="rxLoopFile" type="file" accept="audio/*" multiple hidden />
-          <button class="rx-btn rx-sm-text" id="rxLoopAdd" type="button">Add loops…</button>
+          <button class="rx-btn rx-sm-text" id="rxLoopAdd" type="button">Add sounds…</button>
         </div>
       </section>
 

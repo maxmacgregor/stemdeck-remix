@@ -6,6 +6,8 @@ PUT    /api/jobs/{id}/remixes/{rid}           replace one (the editor autosaves 
 DELETE /api/jobs/{id}/remixes/{rid}
 GET    /api/jobs/{id}/remixes/{rid}/export.{wav,mp3}
 POST   /api/jobs/{id}/remixes/{rid}/rekordbox  the same, into the rekordbox folder on this computer
+GET    /api/jobs/{id}/remixes/{rid}/stems.zip  a WAV of each stem, all in line
+POST   /api/jobs/{id}/remixes/{rid}/song      the remix as a new song in the library
 POST   /api/jobs/{id}/tempo                   the library's BPM, from the corrected beats
 POST   /api/jobs/{id}/steady                  the song's stems at a steady tempo (app/pipeline/steady.py)
 GET    /api/jobs/{id}/steady/{key}/{stem}.flac
@@ -19,6 +21,9 @@ import os
 import re
 import subprocess
 import tempfile
+import zipfile
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,10 +36,14 @@ from starlette.background import BackgroundTask
 from app.api.stems import _read_beat_grid
 from app.core import arrangement, loops
 from app.core.config import JOB_ID_RE, JOBS_DIR, STEM_NAMES
+from app.core.models import LOUDNESS_VERSION
 from app.core.registry import get as registry_get
 from app.core.registry import persist as registry_persist
-from app.core.stem_files import stem_url
-from app.pipeline import loop_audio, rekordbox, remix_render, serato_tags, steady
+from app.core.registry import register as registry_register
+from app.core.stem_files import stem_path, stem_url
+from app.core.stems_location import is_relocating
+from app.pipeline import loop_audio, rekordbox, remix_render, remix_stems, serato_tags, steady
+from app.pipeline.analyze import measure_loudness
 from app.pipeline.audio_encoders import transpose_export
 from app.pipeline.grid_lock import LockError, grid_bpm
 
@@ -56,6 +65,11 @@ class OverBody(BaseModel):
     gain_db: float = Field(default=0.0, ge=-120, le=24)
 
 
+class ShotBody(BaseModel):
+    id: str = Field(pattern=r"^[a-f0-9]{12}$")
+    at: float = Field(default=0.0, ge=-arrangement.MAX_SKIP_BEATS, le=arrangement.MAX_SKIP_BEATS)
+
+
 class ClipBody(BaseModel):
     id: str = Field(pattern=r"^[a-zA-Z0-9_\-]{1,64}$")
     label: str = Field(default="Clip", max_length=200)
@@ -68,6 +82,7 @@ class ClipBody(BaseModel):
     fade_out: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
     over: OverBody | None = None
     loops: list[str] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_LOOPS)
+    shots: list[ShotBody] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_SHOTS)
 
 
 class StemMixBody(BaseModel):
@@ -75,11 +90,18 @@ class StemMixBody(BaseModel):
     mute: bool = False
 
 
+class LoopMixBody(StemMixBody):
+    semitones: int | None = Field(
+        default=None, ge=-arrangement.MAX_SEMITONES, le=arrangement.MAX_SEMITONES
+    )
+
+
 class GuestBody(BaseModel):
     job_id: str = Field(pattern=r"^[a-f0-9]{12}$")
     grid: GridBody = Field(default_factory=GridBody)
     semitones: int = Field(default=0, ge=-arrangement.MAX_SEMITONES, le=arrangement.MAX_SEMITONES)
     nudge_ms: int = Field(default=0, ge=-arrangement.MAX_NUDGE_MS, le=arrangement.MAX_NUDGE_MS)
+    gain_db: float = Field(default=0.0, ge=-arrangement.MAX_MATCH_DB, le=arrangement.MAX_MATCH_DB)
     mix: dict[str, StemMixBody] = Field(default_factory=dict, max_length=16)
 
 
@@ -97,7 +119,7 @@ class RemixBody(BaseModel):
         default=None, ge=arrangement.MIN_STEADY_BPM, le=arrangement.MAX_STEADY_BPM
     )
     guest: GuestBody | None = None
-    loop_mix: dict[str, StemMixBody] = Field(
+    loop_mix: dict[str, LoopMixBody] = Field(
         default_factory=dict, max_length=arrangement.MAX_REMIX_LOOPS
     )
 
@@ -207,14 +229,18 @@ def delete_remix(job_id: str, remix_id: str) -> dict:
     return {"deleted": remix_id}
 
 
-def _prepare(
-    job_id: str, job: Any, job_dir: Path, bpm: float, semitones: int = 0
-) -> tuple[Path, dict[str, Any]]:
-    """The song at a steady tempo, or a 422 saying why it can't be. Blocking."""
+def _check_transpose(semitones: int) -> None:
     if semitones and transpose_export() is not True:
         raise HTTPException(
             status_code=422, detail="this ffmpeg build cannot change key (no rubberband filter)"
         )
+
+
+def _prepare(
+    job_id: str, job: Any, job_dir: Path, bpm: float, semitones: int = 0
+) -> tuple[Path, dict[str, Any]]:
+    """The song at a steady tempo, or a 422 saying why it can't be. Blocking."""
+    _check_transpose(semitones)
     beats = _beats(job_id)
     try:
         return steady.prepare(
@@ -242,6 +268,20 @@ def sync_tempo(job_id: str) -> dict:
     return {"bpm": job.bpm}
 
 
+@lru_cache(maxsize=64)
+def _measured(files: tuple[tuple[Path, int], ...]) -> float | None:
+    return measure_loudness([path for path, _ in files])[0]
+
+
+def _loudness(job: Any, stems_dir: Path) -> float | None:
+    """How loud the song is, in LUFS: as it was analysed, or measured from its
+    stems when that was done an older way (LOUDNESS_VERSION)."""
+    if job.lufs is not None and job.loudness_version == LOUDNESS_VERSION:
+        return job.lufs
+    paths = [stem_path(stems_dir, name) for name in remix_render.song_stems(stems_dir)]
+    return _measured(tuple((p, p.stat().st_mtime_ns) for p in paths))
+
+
 @router.post("/{job_id}/steady")
 def make_steady(job_id: str, body: SteadyBody) -> dict:
     job, job_dir = _job_dir(job_id)
@@ -253,6 +293,7 @@ def make_steady(job_id: str, body: SteadyBody) -> dict:
     base = f"/api/jobs/{job_id}/steady/{folder.name}"
     return {
         **manifest,
+        "lufs": _loudness(job, job_dir / "stems"),
         "stems": [{"name": n, "url": f"{base}/{n}.flac"} for n in manifest["stems"]],
     }
 
@@ -267,26 +308,39 @@ def get_steady_stem(job_id: str, key: str, name: str) -> FileResponse:
 
 
 def _loops(remix: dict[str, Any]) -> dict[str, tuple[np.ndarray, float]]:
-    """The sound loops the remix plays, each at its tempo."""
+    """The loops and one-shots the remix plays, each at its tempo and in its key."""
     out = {}
-    for loop_id in dict.fromkeys(x for clip in remix["clips"] for x in clip["loops"]):
+    used = [x for clip in remix["clips"] for x in clip["loops"]]
+    used += [shot["id"] for clip in remix["clips"] for shot in clip["shots"]]
+    for loop_id in dict.fromkeys(used):
         loop = loops.load(loop_id)
         if loop is None:
             raise HTTPException(status_code=409, detail="a loop in this remix has been deleted")
         try:
-            path = loop_audio.prepare(loop, remix["bpm"])
+            semitones = remix["loop_mix"].get(loop_id, {}).get("semitones", 0)
+            _check_transpose(semitones)
+            path = loop_audio.prepare(loop, remix["bpm"], semitones)
         except LockError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         out[loop_id] = (remix_render.decode_stem(path), loop_audio.length(loop, remix["bpm"]))
     return out
 
 
-def _render(
-    job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]
-) -> tuple[np.ndarray, list[serato_tags.Cue]]:
-    """The remix as audio, and a cue at the start of each part. Blocking."""
+@dataclass(frozen=True)
+class _Sources:
+    """Everything a remix is rendered from, on its own clock."""
+
+    host: remix_render.Deck
+    guest: remix_render.Deck | None
+    sounds: dict[str, tuple[np.ndarray, float]]
+    beats: list[tuple[float, bool]]  # the first song's: (time, whether it starts a bar)
+    downbeat: float  # the first one in the recording, after any silence or pickup
+
+
+def _sources(job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]) -> _Sources:
+    """Open what the remix plays from. Blocking."""
     bpm, guest = remix["bpm"], remix["guest"]
-    down = remix["grid"]["downbeat"]
+    bpb, down = remix["grid"]["beats_per_bar"], remix["grid"]["downbeat"]
     if bpm is None:
         beats = _beats(job_id)
         starts = arrangement.bar_starts(
@@ -294,11 +348,17 @@ def _render(
         )
         host = remix_render.original_deck(job_dir / "stems", starts)
         times = arrangement.grid_beats(beats.get("beats"), _duration(job, beats), job.bpm)
-        downbeat = times[min(down, len(times) - 1)]
+        first = min(down, len(times) - 1)
+        downbeat = times[first]
     else:
         folder, manifest = _prepare(job_id, job, job_dir, bpm)
         host = steady.deck(folder, manifest, remix["grid"])
-        downbeat = (manifest["first"] + down) * manifest["period"]
+        period = manifest["period"]
+        # Every beat of every bar, also where bar 1 starts before the recording does.
+        times = [k * period for k in range(*(round(host.starts[i] / period) for i in (0, -1)))]
+        first = 0
+        downbeat = (manifest["first"] + down) * period
+    marked = [(t, i >= first and (i - first) % bpb == 0) for i, t in enumerate(times)]
     second = None
     if guest is not None:
         try:
@@ -309,10 +369,21 @@ def _render(
             ) from exc
         prepared = _prepare(guest["job_id"], guest_job, guest_dir, bpm, guest["semitones"])
         second = steady.deck(*prepared, guest["grid"])
+    return _Sources(host, second, _loops(remix), marked, downbeat)
+
+
+def _render(
+    job_id: str, job: Any, job_dir: Path, remix: dict[str, Any]
+) -> tuple[np.ndarray, list[serato_tags.Cue]]:
+    """The remix as audio, and a cue at the start of each part. Blocking."""
+    src = _sources(job_id, job, job_dir, remix)
+    host = src.host
     audio = remix_render.render(
-        host.load_stem, host.stems, host.starts, remix, guest=second, loops=_loops(remix)
+        host.load_stem, host.stems, host.starts, remix, guest=src.guest, loops=src.sounds
     )
-    parts = arrangement.cue_points(remix["clips"], host.starts, downbeat, serato_tags.MAX_CUES, bpm)
+    parts = arrangement.cue_points(
+        remix["clips"], host.starts, src.downbeat, serato_tags.MAX_CUES, remix["bpm"]
+    )
     return audio, [serato_tags.Cue(at, clip["label"], clip["color"]) for at, clip in parts]
 
 
@@ -386,6 +457,68 @@ def export_to_rekordbox(job_id: str, remix_id: str) -> dict:
     finally:
         temp.unlink(missing_ok=True)
     return {"file": str(out), "library": str(library)}
+
+
+class SongBody(BaseModel):
+    title: str | None = Field(default=None, max_length=300)
+
+
+@router.post("/{job_id}/remixes/{remix_id}/song", status_code=201)
+def save_as_song(job_id: str, remix_id: str, body: SongBody) -> dict:
+    """The remix as a song of its own, stems and all, to remix or mash up again."""
+    job, job_dir, remix = _exportable(job_id, remix_id)
+    if is_relocating():
+        raise HTTPException(status_code=409, detail="the library is being moved")
+    title = arrangement.clean_text(body.title, 200) or _tags(job, remix)["title"]
+    src = _sources(job_id, job, job_dir, remix)
+    try:
+        made = remix_stems.save_song(
+            job, title, remix, src.host, src.guest, src.sounds, src.beats, JOBS_DIR
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.exception("failed to save remix %s of %s as a song", remix_id, job_id)
+        raise HTTPException(status_code=500, detail="failed to save the song") from exc
+    if made is None:
+        raise HTTPException(status_code=422, detail="nothing in the remix makes a sound")
+    registry_register(made)
+    registry_persist(JOBS_DIR)
+    return {"job_id": made.id, "title": made.title}
+
+
+@router.get("/{job_id}/remixes/{remix_id}/stems.zip")
+def export_stems(job_id: str, remix_id: str) -> FileResponse:
+    job, job_dir, remix = _exportable(job_id, remix_id)
+    src = _sources(job_id, job, job_dir, remix)
+    # Cut short, so a long title never costs a file the end of its name.
+    base = Path(_filename(job.title, remix["name"], "zip")).stem[:90].strip()
+    fd, name = tempfile.mkstemp(prefix="stemdeck-remix-", suffix=".zip")
+    os.close(fd)
+    out = Path(name)
+    try:
+        with tempfile.TemporaryDirectory(prefix="stemdeck-stems-") as scratch:
+            folder = Path(scratch)
+            names, _ = remix_stems.write_stems(remix, src.host, src.guest, src.sounds, folder)
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as pack:
+                for stem in names:
+                    pack.write(folder / f"{stem}.wav", f"{base} - {stem.capitalize()}.wav")
+        if not names:
+            raise HTTPException(status_code=422, detail="nothing in the remix makes a sound")
+    except HTTPException:
+        out.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        out.unlink(missing_ok=True)
+        logger.exception("failed to export the stems of remix %s of %s", remix_id, job_id)
+        raise HTTPException(status_code=500, detail="failed to render the stems") from exc
+    tags = _tags(job, remix)
+    tempo = f"{tags['TBPM']} BPM" if "TBPM" in tags else ""
+    facts = " ".join(x for x in (tempo, tags.get("TKEY")) if x)
+    return FileResponse(
+        out,
+        media_type="application/zip",
+        filename=f"{base} stems ({facts}).zip" if facts else f"{base} stems.zip",
+        background=BackgroundTask(_unlink, out),
+    )
 
 
 @router.get("/{job_id}/remixes/{remix_id}/export.{ext}")

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import struct
 import subprocess
+import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree
@@ -14,9 +16,10 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core import arrangement
 from app.core import registry as _registry
 from app.core.config import ffmpeg_executable
-from app.core.models import Job
+from app.core.models import LOUDNESS_VERSION, Job
 from app.main import app
 from app.pipeline import rekordbox, remix_render
 
@@ -334,3 +337,83 @@ def test_an_empty_remix_does_not_export(client, jobs_dir):
     rid = client.post(f"/api/jobs/{SONG}/remixes", json={}).json()["id"]
     assert client.get(f"/api/jobs/{SONG}/remixes/{rid}/export.wav").status_code == 422
     assert client.get(f"/api/jobs/{SONG}/remixes/{rid}/export.flac").status_code == 422
+
+
+def _pack(client, url: str, tmp_path: Path) -> dict[str, np.ndarray]:
+    res = client.get(url)
+    assert res.status_code == 200, res.text
+    with zipfile.ZipFile(io.BytesIO(res.content)) as pack:
+        return {
+            name.removesuffix(".wav").split(" - ")[-1]: _decode(pack.read(name), ".wav", tmp_path)
+            for name in pack.namelist()
+        }
+
+
+def test_the_stems_of_a_remix_line_up_and_add_up_to_it(client, jobs_dir, tmp_path):
+    _song(jobs_dir)
+    clips = [_clip("a", 2, 4, mute=["vocals"]), _clip("b", 0, 1, gain_db=12)]  # loud enough to clip
+    remixes = f"/api/jobs/{SONG}/remixes"
+    mix = {"drums": {"gain_db": 6}}
+    made = client.post(remixes, json={"name": "R", "clips": clips, "mix": mix}).json()
+    whole = _decode(client.get(f"{remixes}/{made['id']}/export.wav").content, ".wav", tmp_path)
+    assert np.abs(whole).max() > 0.95  # it was turned down
+    stems = _pack(client, f"{remixes}/{made['id']}/stems.zip", tmp_path)
+    assert list(stems) == ["Vocals", "Drums"]
+    assert np.abs(stems["Vocals"][: 3 * SR]).max() == 0
+    assert np.abs(sum(stems.values()) - whole).max() < 1e-3
+
+
+def test_a_remix_becomes_a_song_of_its_own(client, jobs_dir):
+    _song(jobs_dir)
+    remixes = f"/api/jobs/{SONG}/remixes"
+    clips = [_clip("Drop", 2, 3), _clip("Build", 0, 1, mute=["vocals"])]
+    made = client.post(remixes, json={"name": "Club", "clips": clips}).json()
+    res = client.post(f"{remixes}/{made['id']}/song", json={})
+    assert res.status_code == 201, res.text
+    new = res.json()["job_id"]
+    assert res.json()["title"] == "My Song - Club"
+    song = client.get(f"/api/jobs/{new}/remixes").json()["song"]
+    assert [s["name"] for s in song["stems"]] == ["vocals", "drums"]
+    assert [(s["name"], s["start"], s["end"]) for s in song["sections"]] == [
+        ("Drop", 0.0, 2.0),
+        ("Build", 2.0, 4.0),
+    ]
+    assert song["beats"] == [i * 0.5 for i in range(8)]
+    assert (song["bpm"], song["grid"]["downbeat"], song["duration"]) == (120, 0, 4.0)
+    assert client.get(song["stems"][0]["url"]).status_code == 200
+    assert new in {j["job_id"] for j in client.get("/api/jobs").json()}
+
+    silent = [_clip("x", 0, 1, mute=["vocals", "drums"])]
+    made = client.post(remixes, json={"clips": silent}).json()
+    before = {p.name for p in jobs_dir.iterdir()}
+    assert client.post(f"{remixes}/{made['id']}/song", json={}).status_code == 422
+    assert {p.name for p in jobs_dir.iterdir()} == before
+
+
+def test_the_second_songs_level_turns_all_of_it_down():
+    tone = np.full((4 * SR, 2), 0.4, dtype=np.float32)
+    deck = remix_render.Deck(lambda _: tone, ["vocals", "drums"], [0.0, 2.0, 4.0])
+    over = {"job_id": "f" * 12, "from_bar": 0, "skip": 0, "stems": ["vocals"], "gain_db": 0}
+    clip = {**_clip("a", 0, 1, mute=["vocals", "drums"]), "over": over}
+    remix = {"clips": [clip], "bpm": 120, "guest": {"job_id": "f" * 12, "gain_db": -6, "mix": {}}}
+    out = remix_render.render(deck.load_stem, deck.stems, deck.starts, remix, guest=deck)
+    assert out[SR, 0] == pytest.approx(0.4 * 10 ** (-6 / 20), rel=1e-3)
+
+
+def test_beats_and_bars_follow_the_clips():
+    beats = [(0.5 * i, i >= 1 and (i - 1) % 4 == 0) for i in range(16)]  # a pickup beat first
+    starts = arrangement.bar_starts([t for t, _ in beats], 8.0, {"downbeat": 1})
+    placed = arrangement.remix_beats([_clip("a", 1, 2), _clip("b", 0, 1)], starts, beats)
+    assert [t for t, _ in placed] == [0.5 * i for i in range(9)]
+    # Bar 0 brings its pickup with it, so the count starts again after it.
+    marks = [{"beat": 0, "beats_per_bar": 4}, {"beat": 5, "beats_per_bar": 4}]
+    assert arrangement.bar_marks(placed, 4) == marks
+
+
+def test_the_songs_loudness_comes_with_its_steady_stems(client, jobs_dir):
+    _song(jobs_dir)
+    url = f"/api/jobs/{SONG}/steady"
+    measured = client.post(url, json={"bpm": 120}).json()["lufs"]
+    assert -30 < measured < -8
+    _registry.get(SONG).lufs, _registry.get(SONG).loudness_version = -9.5, LOUDNESS_VERSION
+    assert client.post(url, json={"bpm": 120}).json()["lufs"] == -9.5

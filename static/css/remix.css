@@ -65,7 +65,7 @@ button { font: inherit; color: inherit; }
 .rx-export { position: relative; }
 .rx-menu {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 30;
-  display: flex; flex-direction: column; min-width: 170px; padding: 4px;
+  display: flex; flex-direction: column; min-width: 170px; white-space: nowrap; padding: 4px;
   background: var(--panel-2); border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
   box-shadow: 0 10px 30px rgba(0,0,0,.45);
 }
@@ -146,10 +146,10 @@ button { font: inherit; color: inherit; }
 .rx-guest-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 22vw; }
 .rx-guest-title:empty { display: none; }
 .rx-guest-tools { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
-.rx-guest-key { min-width: 74px; text-align: center; color: var(--fg); white-space: nowrap; }
+.rx-guest-key { min-width: 34px; text-align: center; color: var(--fg); white-space: nowrap; }
 .rx-guest .rx-src-wave-wrap { height: 52px; }
 .rx-guest.empty .rx-panel-head { padding-bottom: 8px; }
-.rx-nudge { width: 62px; height: 24px; font-family: var(--font-mono); }
+.rx-nudge { width: 54px; height: 24px; font-family: var(--font-mono); }
 .rx-beat { width: 560px; max-width: 92vw; }
 .rx-beat canvas { display: block; width: 100%; height: 90px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .rx-beat .rx-row { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
@@ -193,6 +193,13 @@ button { font: inherit; color: inherit; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   background: var(--panel-3); color: var(--accent); border: 1px solid var(--accent);
 }
+.rx-loop-shift { min-width: 34px; text-align: center; font-size: 12px; font-family: var(--font-mono); }
+.rx-shot {
+  position: absolute; top: 24px; z-index: 3; height: 15px; max-width: 110px; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  background: var(--accent); color: #1a1205; border-radius: 0 4px 4px 0; font-size: 10px; font-weight: 600; line-height: 15px; cursor: grab; touch-action: none;
+}
+.rx-shot::before { content: ""; position: absolute; left: 0; top: 0; width: 2px; height: 100%; background: #fff; }
+.rx-mix-deck { display: flex; align-items: center; justify-content: space-between; }
 .rx-clip.drop-on { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* ── Arrangement ─────────────────────────────────────── */
@@ -299,12 +306,14 @@ button { font: inherit; color: inherit; }
 /* ── Bottom: inspector and mixer ─────────────────────── */
 .rx-bottom { display: grid; grid-template-columns: 1fr 340px; gap: 8px; min-height: 0; }
 .rx-inspector { overflow: auto; }
-.rx-insp-body { padding: 4px 14px 14px; display: grid; gap: 12px; }
+.rx-insp-body { padding: 4px 14px 14px; display: flex; flex-wrap: wrap; gap: 10px 28px; }
+.rx-inspector .rx-panel-head { flex-wrap: wrap; }
+.rx-insp-body > .rx-actions { width: 100%; }
 .rx-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .rx-row > label, .rx-field-label { color: var(--muted); font-size: 12px; min-width: 64px; }
 .rx-row .rx-input { height: 28px; }
 .rx-num { width: 64px; font-family: var(--font-mono); }
-.rx-label-input { flex: 1; min-width: 160px; max-width: 340px; }
+.rx-label-input { width: 190px; }
 .rx-muted-text { color: var(--muted); }
 .rx-stem-toggle {
   height: 26px; padding: 0 10px; border-radius: 13px; cursor: pointer; font-size: 12px; font-weight: 500;

@@ -188,7 +188,7 @@
     },
     {
       "why": "The Arrange screen: a second song, its tempo and key match, and the remix export",
-      "paths": ["app/api/remix.py", "app/core/arrangement.py", "app/pipeline/remix_render.py", "app/pipeline/steady.py", "app/pipeline/grid_lock.py", "app/api/loops.py", "app/core/loops.py", "app/pipeline/loop_audio.py", "app/pipeline/rekordbox.py", "static/remix.html", "static/css/remix.css", "static/js/remix/**"],
+      "paths": ["app/api/remix.py", "app/core/arrangement.py", "app/pipeline/remix_render.py", "app/pipeline/remix_stems.py", "app/pipeline/steady.py", "app/pipeline/grid_lock.py", "app/api/loops.py", "app/core/loops.py", "app/pipeline/loop_audio.py", "app/pipeline/rekordbox.py", "static/remix.html", "static/css/remix.css", "static/js/remix/**"],
       "specs": ["remix-second-song"]
     },
     {
