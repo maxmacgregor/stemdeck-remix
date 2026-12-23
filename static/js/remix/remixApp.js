@@ -15,6 +15,7 @@ import {
   addLoop,
   addShot,
   barAt,
+  barBeats,
   barCount,
   barsLabel,
   barStarts,
@@ -28,6 +29,7 @@ import {
   cloneClips,
   createHistory,
   duplicateClips,
+  fitClips,
   fmtTime,
   gridBeats,
   guestClips,
@@ -117,7 +119,7 @@ const S = {
   hostDeck: null, // which of the song's stems are loaded: "original" or a tempo
   guest: null, // the second song as loaded: { deck, jobId, song, steady, starts, songStarts, envs, envMax }
   loops: [], // the library's sound loops: { id, name, beats, seconds }
-  loopDecks: new Map(), // loop id -> the tempo and beats it is loaded at
+  loopDecks: new Map(), // loop id -> { deck, ready }: the tempo, beats and key it is loaded at, and when it is
   guestMissing: null, // why the second song could not be loaded
   songStarts: [0, 0], // bar lines in the original recording, where the sections are
   starts: [0, 0], // bar lines in the stems being played
@@ -338,12 +340,18 @@ async function loadLoops(also = []) {
     if (!loop) return;
     const semitones = loopShift(loop);
     const deck = `${loop.beats ? bpm : ""}/${loop.beats}/${semitones}`;
-    if (S.loopDecks.get(id) === deck) return;
-    S.loopDecks.set(id, deck);
+    const now = S.loopDecks.get(id);
+    if (now?.deck === deck) { await now.ready.catch(() => {}); return; }
+    const entry = { deck };
+    S.loopDecks.set(id, entry);
+    // One at a time for each sound, so the last one asked for is the one that stays.
+    entry.ready = Promise.resolve(now?.ready).catch(() => {})
+      .then(() => player.loadLoop(id, `/api/loops/${id}/at/${bpm}.flac?semitones=${semitones}`, (loop.beats * 60) / bpm));
     try {
-      await player.loadLoop(id, `/api/loops/${id}/at/${bpm}.flac?semitones=${semitones}`, (loop.beats * 60) / bpm);
+      await entry.ready;
       fresh = true;
     } catch (e) {
+      if (S.loopDecks.get(id) !== entry) return;
       S.loopDecks.delete(id);
       player.setStemMix(LOOP + id, { mute: true }); // not at the last tempo's speed
       toast(e.message, { error: true, ms: 7000 });
@@ -1091,9 +1099,9 @@ function renderGrid() {
   if (bpm != null) el.steadyBpm.value = String(bpm);
 }
 
-/** The song's own tempo, unrounded, from its beats. */
-function songTempo() {
-  const b = S.beats;
+/** A song's own tempo, unrounded, from its beats: the first song's, or `song`'s. */
+function songTempo(song = { beats: S.beats, bpm: S.song?.bpm }) {
+  const b = song.beats || [];
   if (b.length > 8) {
     const gaps = [];
     for (let i = 1; i < b.length; i++) gaps.push(b[i] - b[i - 1]);
@@ -1101,7 +1109,7 @@ function songTempo() {
     const med = gaps[gaps.length >> 1];
     if (med > 0) return 60 / med;
   }
-  return S.song?.bpm || 120;
+  return song.bpm || 120;
 }
 
 const bpmText = () => `${Math.round(songTempo())} BPM`;
@@ -1153,7 +1161,8 @@ function blendField(c, it) {
   const sizes = [...new Set([...BLENDS, c.blend || 0])].sort((a, b) => a - b);
   const text = (n) => (n === 0 ? "None" : n === 0.25 ? "¼ bar" : n === 0.5 ? "½ bar" : barsLabel(n));
   return `<label for="rxBlend" style="min-width:auto" title="${why}">Blend in</label>
-    <select id="rxBlend" class="rx-select rx-select-sm" title="${why}"${before && !before.clip.fade_out && !c.fade_in ? "" : " disabled"}>${sizes.map((n) => `<option value="${n}"${n === (c.blend || 0) ? " selected" : ""}>${text(n)}</option>`).join("")}</select>`;
+    <select id="rxBlend" class="rx-select rx-select-sm" title="${why}"${before && !before.clip.fade_out && !c.fade_in ? "" : " disabled"}>${sizes.map((n) => `<option value="${n}"${n === (c.blend || 0) ? " selected" : ""}>${text(n)}</option>`).join("")}</select>
+    ${it.blendIn && [...songStems(), ...guestStems()].includes("bass") ? `<label class="rx-check" title="The two basslines don't play together: one takes over from the other at the join"><input id="rxBassSwap" type="checkbox"${c.bass_swap === false ? "" : " checked"} /> Swap bass</label>` : ""}`;
 }
 
 /** The second song's part in one clip. */
@@ -1179,6 +1188,14 @@ function shotRow(c) {
 }
 
 function renderInspector() {
+  const was = el.inspector.contains(document.activeElement) && document.activeElement;
+  const slider = was?.type === "range" && (was.id ? `#${was.id}` : `[data-level="${was.dataset.level}"][data-deck="${was.dataset.deck}"]`);
+  drawInspector();
+  // Drawn again under a slider: keep the arrow keys on it.
+  if (slider) el.inspector.querySelector(slider)?.focus();
+}
+
+function drawInspector() {
   const ids = selectedIds();
   const box = el.inspector;
   if (S.range) {
@@ -1343,6 +1360,8 @@ function wireInspector() {
     else if (t.id === "rxBlend") {
       t.blur();
       commit({ clips: updateClip(S.current.clips, id, { blend: Number(t.value) }) });
+    } else if (t.id === "rxBassSwap") {
+      commit({ clips: updateClip(S.current.clips, id, { bass_swap: t.checked }) });
     } else if (t.dataset.shotAt) {
       const at = Math.max(0, (Number(t.value) || 1) - 1);
       const shots = c.shots.map((s, i) => (i === Number(t.dataset.shotAt) ? { ...s, at } : s));
@@ -1408,6 +1427,9 @@ function applyMix() {
     const whole = name.startsWith(GUEST) ? S.current.guest?.gain_db || 0 : 0;
     player.setStemMix(name, { gainDb: (m.gain_db || 0) + whole, mute: !!m.mute });
   }
+  // A soloed stem that is gone would leave everything else silent.
+  const here = new Set(mixRows().map((r) => r.name));
+  for (const name of S.solo) if (!here.has(name)) S.solo.delete(name);
   player.setSolo(S.solo);
 }
 
@@ -1757,7 +1779,8 @@ function pasteIndex() {
 
 function paste() {
   if (!S.clipboard.length) { toast("Nothing to paste: copy or cut a clip first"); return; }
-  const copies = cloneClips(S.clipboard);
+  const copies = cloneClips(fitClips(S.clipboard, { bpm: S.current.bpm, guestId: S.current.guest?.job_id }));
+  if (!copies.length) { toast("Those clips play a second song this remix doesn't have"); return; }
   if (S.range) {
     // After the selected bars: cut there first, so the paste lands on that bar line.
     const out = splitRange(S.current.clips, S.starts, 0, S.range[1], beatsBetween);
@@ -2323,36 +2346,51 @@ function wireKeys() {
 
 // ─── Top bar and transport ───────────────────────────────────
 
-function exportRemix(ext) {
+/** Save what is on screen before exporting it. False, having said why, when there is nothing to export or it can't be saved. */
+async function readyToExport() {
   el.exportMenu.classList.add("hidden");
-  if (!S.current.clips.length) { toast("Add some clips first"); return; }
-  flushSave().then(() => {
-    const url = new URL(`/api/jobs/${S.jobId}/remixes/${S.current.id}/${ext === "zip" ? "stems.zip" : `export.${ext}`}`, location.href).href;
-    const filename = `${[S.song.title, S.current.name].filter(Boolean).join(" - ").replace(/[\\/:*?"<>|]+/g, " ")}.${ext}`;
-    const invoke = window.__TAURI__?.core?.invoke;
+  if (!S.current.clips.length) { toast("Add some clips first"); return false; }
+  await flushSave();
+  if (el.save.textContent !== "Not saved") return true;
+  toast("Your last changes could not be saved, so the export would be out of date. Is StemDeck still running?", { error: true, ms: 7000 });
+  return false;
+}
+
+async function exportRemix(ext) {
+  if (!await readyToExport()) return;
+  const url = new URL(`/api/jobs/${S.jobId}/remixes/${S.current.id}/${ext === "zip" ? "stems.zip" : `export.${ext}`}`, location.href).href;
+  const filename = `${[S.song.title, S.current.name].filter(Boolean).join(" - ").replace(/[\\/:*?"<>|]+/g, " ")}.${ext}`;
+  const invoke = window.__TAURI__?.core?.invoke;
+  try {
     if (invoke) {
-      invoke("pick_export_destination", { filename }).then((token) => {
-        if (!token) return null;
-        toast("Rendering the remix…", { ms: 60000 });
-        return invoke("download_to_path", { token, url }).then(() => toast("Exported"));
-      }).catch((e) => toast(`Export failed: ${e?.message || e}`, { error: true }));
+      const token = await invoke("pick_export_destination", { filename });
+      if (!token) return;
+      toast("Rendering the remix…", { ms: 600000 });
+      await invoke("download_to_path", { token, url });
+      toast("Exported");
       return;
     }
-    toast("Rendering the remix… the download starts when it is ready.", { ms: 5000 });
+    toast("Rendering the remix…", { ms: 600000 });
+    // Fetched rather than linked to, so a failure can say why.
+    const res = await fetch(url);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+    const named = /filename\*=utf-8''([^;]+)/i.exec(res.headers.get("content-disposition") || "")?.[1];
     const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
+    a.href = URL.createObjectURL(await res.blob());
+    a.download = named ? decodeURIComponent(named) : /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "")?.[1] || filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
-  });
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    toast("Exported to your downloads");
+  } catch (e) {
+    toast(`Export failed: ${e?.message || e}`, { error: true, ms: 7000 });
+  }
 }
 
 /** Make the remix a song of its own, so it can be remixed or mashed up again. */
 async function saveToLibrary() {
-  el.exportMenu.classList.add("hidden");
-  if (!S.current.clips.length) { toast("Add some clips first"); return; }
-  await flushSave();
+  if (!await readyToExport()) return;
   toast("Saving the remix as a new song…", { ms: 120000 });
   try {
     const { title } = await api(`/api/jobs/${S.jobId}/remixes/${S.current.id}/song`, { method: "POST", body: "{}" });
@@ -2363,9 +2401,7 @@ async function saveToLibrary() {
 }
 
 async function exportToRekordbox() {
-  el.exportMenu.classList.add("hidden");
-  if (!S.current.clips.length) { toast("Add some clips first"); return; }
-  await flushSave();
+  if (!await readyToExport()) return;
   toast("Rendering the remix…", { ms: 60000 });
   try {
     const out = await api(`/api/jobs/${S.jobId}/remixes/${S.current.id}/rekordbox`, { method: "POST" });
@@ -2382,6 +2418,7 @@ const couldNotOpen = (e) => toast(`Could not open the remix: ${e.message}`, { er
 
 function wireTop() {
   el.remixSelect.addEventListener("change", async () => {
+    el.remixSelect.blur();
     await flushSave();
     const r = S.remixes.find((x) => x.id === el.remixSelect.value);
     if (r) openRemix(r).catch(couldNotOpen);
@@ -2427,6 +2464,7 @@ function wireTop() {
   el.undo.addEventListener("click", undo);
   el.redo.addEventListener("click", redo);
   el.bpb.addEventListener("change", () => {
+    el.bpb.blur();
     setGrid({ beats_per_bar: Number(el.bpb.value) });
     toast("Bar lines moved. Clips keep their bar numbers; undo puts it back.", { ms: 3200 });
   });
@@ -2443,6 +2481,7 @@ function wireTop() {
     if (S.current) renderArrangement();
   });
   $("rxFix").addEventListener("click", fixHostBeat);
+  el.steady.addEventListener("change", () => el.steady.blur());
   el.steady.addEventListener("change", () => setTempo(el.steady.checked ? Math.round(songTempo()) : null));
   el.steadyBpm.addEventListener("change", () => {
     const bpm = Math.round(Number(el.steadyBpm.value) * 10) / 10;
@@ -2483,83 +2522,107 @@ function wireTop() {
 
 // ─── Putting a song's beat right ─────────────────────────────
 
-/** Open the Fix beat window for a song and save what comes of it. Returns the song as it is now, or null. */
-async function correctBeat(id, song, grid, why) {
+/**
+ * Open the Fix beat window for a song and save what comes of it. The song's own
+ * remixes are moved to its new bars, on the same music; `grid` is the count
+ * to start from, and `remixId` the remix it is from. Returns { song, grid,
+ * remixes } as they are now, or null.
+ */
+async function correctBeat(id, song, grid, { why, remixId } = {}) {
   player.pause();
   updatePlayButton();
   const fix = await fixBeat({ id, song, grid, why });
   if (!fix) return null;
+  const { remixes } = await api(`/api/jobs/${id}/remixes`);
   const bars = fix.grid && [{ beat: fix.grid.downbeat, beats_per_bar: fix.grid.beats_per_bar }];
   await (fix.reset
     ? api(`/api/jobs/${id}/beats`, { method: "DELETE" })
     : api(`/api/jobs/${id}/beats`, { method: "PATCH", body: JSON.stringify({ beats: fix.beats.map((t) => Math.round(t * 1e6) / 1e6), bars }) }));
   await api(`/api/jobs/${id}/tempo`, { method: "POST" });
-  const fresh = (await api(`/api/jobs/${id}/remixes`)).song;
-  return { song: fresh, grid: fix.grid ?? fresh.grid };
+  const read = (await api(`/api/jobs/${id}/remixes`)).song;
+  const now = { ...read, duration: read.duration || song.duration };
+  const nowGrid = fix.grid ?? now.grid;
+  const moved = remixes.map((r) => ownBeatMoved(r, song, now, r.id === remixId ? nowGrid : { ...cleanGrid(r.grid), downbeat: nowGrid.downbeat }));
+  return { song: now, grid: nowGrid, remixes: await Promise.all(moved.map((r) => putRemix(id, r))) };
 }
 
-/** The first song's beat. Every remix of it is moved to the new bars, on the same music. */
+const putRemix = (jobId, r) => api(`/api/jobs/${jobId}/remixes/${r.id}`, { method: "PUT", body: JSON.stringify(r) });
+
+/** Remix `r` of a song that was counted as `was` and is now counted as `now`, with bars by `grid`. */
+function ownBeatMoved(r, was, now, grid) {
+  const [before, after] = [songTempo(was), songTempo(now)];
+  // A remix that was at the song's own tempo stays at it.
+  const follows = r.bpm != null && (r.bpm === Math.round(before) || !canStretch(tempoChange(after, r.bpm)));
+  const bpm = follows ? Math.round(after) : r.bpm;
+  const clips = recount(r.clips, songBars(was, r.grid), songBars(now, grid),
+    barBeats(before, r.bpm, cleanGrid(r.grid).beats_per_bar), barBeats(after, bpm, cleanGrid(grid).beats_per_bar));
+  return { ...r, grid, bpm, clips };
+}
+
+/** Remix `r` with a second song that was counted as `was` and is now counted as `now`, with bars by `grid`. */
+function guestBeatMoved(r, was, now, grid) {
+  const perBar = barBeats(songTempo(now), r.bpm, cleanGrid(grid).beats_per_bar);
+  return { ...r, guest: { ...r.guest, grid }, clips: recountOver(r.clips, songBars(was, r.guest.grid), songBars(now, grid), perBar) };
+}
+
+/** Line the second song up by the drums again after either song's beats moved, in every remix of the two. */
+async function nudgeAgain() {
+  const ms = S.guest ? measureNudge() : null;
+  if (ms == null) return;
+  const { job_id: guestId } = S.current.guest;
+  S.current.guest = { ...S.current.guest, nudge_ms: ms };
+  S.remixes = await Promise.all(S.remixes.map((r) => (r.id !== S.current.id && r.guest?.job_id === guestId
+    ? putRemix(S.jobId, { ...r, guest: { ...r.guest, nudge_ms: ms } }) : r)));
+}
+
+/** Show the remix after a beat was put right. Undo can't go back past this: the steps before it count other bars. */
+function showCorrected(text) {
+  S.history.reset(editState());
+  preview(editState());
+  applyMix();
+  renderMixer();
+  scheduleSave();
+  toast(S.guestMissing || text, { error: !!S.guestMissing, ms: 4000 });
+}
+
+/** The first song's beat. */
 async function fixHostBeat() {
-  const old = S.song;
   try {
     await flushSave();
-    const fixed = await correctBeat(S.jobId, { ...S.song, beats: S.beats, duration: songDuration() }, S.current.grid);
+    const song = { ...S.song, beats: S.beats, duration: songDuration() };
+    const fixed = await correctBeat(S.jobId, song, S.current.grid, { remixId: S.current.id });
     if (!fixed) return;
-    const was = Math.round(songTempo());
-    const oldBars = (grid) => songBars({ ...old, beats: S.beats, duration: songDuration() }, grid);
-    const song = { ...fixed.song, duration: fixed.song.duration || songDuration() };
-    const moved = (r) => {
-      const grid = r.id === S.current.id ? fixed.grid : { ...cleanGrid(r.grid), downbeat: fixed.grid.downbeat };
-      return { ...r, grid, clips: recount(r.clips, oldBars(r.grid), songBars(song, grid)) };
-    };
-    const remixes = S.remixes.map(moved);
-    S.song = song;
-    S.beats = song.beats;
-    const now = Math.round(songTempo());
-    // A remix that was at the song's own tempo stays at it.
-    for (const r of remixes) if (r.bpm === was || tempoOut(r.bpm)) r.bpm = now;
-    S.remixes = await Promise.all(remixes.map((r) => api(`/api/jobs/${S.jobId}/remixes/${r.id}`, { method: "PUT", body: JSON.stringify(r) })));
+    S.song = fixed.song;
+    S.beats = fixed.song.beats;
+    S.remixes = fixed.remixes;
+    S.clipboard = []; // it counts the old bars
     S.hostDeck = null;
     el.bpm.textContent = bpmText();
     await openRemix(S.remixes.find((r) => r.id === S.current.id));
-    // Its drums may now sit elsewhere against its beats, so line the second song up again.
-    const ms = S.guest ? measureNudge() : null;
-    if (ms != null && ms !== S.current.guest.nudge_ms) {
-      S.current.guest = { ...S.current.guest, nudge_ms: ms };
-      S.history.reset(editState());
-      preview(editState());
-      scheduleSave();
-    }
-    toast(S.guestMissing || `The song is now counted at ${now} BPM`, { error: !!S.guestMissing, ms: 4000 });
+    await nudgeAgain();
+    showCorrected(`The song is now counted at ${Math.round(songTempo())} BPM`);
   } catch (e) {
     toast(`Could not save the beat: ${e.message}`, { error: true, ms: 6000 });
   }
 }
 
-const tempoOut = (bpm) => bpm != null && !canStretch(tempoChange(songTempo(), bpm));
-
 /** The second song's beat. What the clips play from it stays on the same music. */
 async function fixGuestBeat() {
   const { jobId, song } = S.guest;
-  const { guest } = S.current;
   try {
-    const fixed = await correctBeat(jobId, song, guest.grid);
+    await flushSave();
+    const fixed = await correctBeat(jobId, song, S.current.guest.grid);
     if (!fixed) return;
-    const clips = recountOver(S.current.clips, songBars(song, guest.grid), songBars(fixed.song, fixed.grid));
+    const moved = (r, grid) => guestBeatMoved(r, song, fixed.song, grid);
+    S.remixes = await Promise.all(S.remixes.map((r) => (r.guest?.job_id === jobId && r.id !== S.current.id
+      ? putRemix(S.jobId, moved(r, { ...cleanGrid(r.guest.grid), downbeat: fixed.grid.downbeat })) : r)));
+    Object.assign(S.current, moved(S.current, fixed.grid));
+    S.clipboard = [];
     S.guest = null;
-    S.current.guest = { ...guest, grid: fixed.grid, nudge_ms: 0 };
-    S.current.clips = clips;
-    // Undo can't go back past this: the steps before it count other bars.
-    S.history.reset(editState());
     await openDecks();
     recompute();
-    S.current.guest.nudge_ms = (S.guest && measureNudge()) || 0;
-    S.history.reset(editState());
-    preview(editState());
-    renderMixer();
-    applyMix();
-    scheduleSave();
-    toast(S.guestMissing || `The second song is now counted at ${fixed.song.bpm} BPM`, { error: !!S.guestMissing, ms: 4000 });
+    await nudgeAgain();
+    showCorrected(`The second song is now counted at ${fixed.song.bpm} BPM`);
   } catch (e) {
     toast(`Could not save the beat: ${e.message}`, { error: true, ms: 6000 });
   }
@@ -2641,7 +2704,7 @@ function createSecondSongPanel() {
     async fixPicked(picked) {
       try {
         const { song } = await api(`/api/jobs/${picked.job_id}/remixes`);
-        return !!await correctBeat(picked.job_id, song, song.grid, "This tempo is too far from your remix. If it was heard wrong, fix it here.");
+        return !!await correctBeat(picked.job_id, song, song.grid, { why: "This tempo is too far from your remix. If it was heard wrong, fix it here." });
       } catch (e) {
         toast(`Could not fix that song: ${e.message}`, { error: true });
         return false;
@@ -2723,6 +2786,7 @@ function createLoops() {
     async refresh() {
       S.loops = await api("/api/loops");
       if (!S.current) return;
+      for (const id of [...S.loopDecks.keys()]) if (!loopById(id)) { player.unload(LOOP + id); S.loopDecks.delete(id); }
       renderAll();
       renderMixer();
       loadLoops();

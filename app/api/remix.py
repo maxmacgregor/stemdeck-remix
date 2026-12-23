@@ -87,6 +87,7 @@ class ClipBody(BaseModel):
     fade_out: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
     levels: Levels = Field(default_factory=dict, max_length=16)
     blend: float = Field(default=0.0, ge=0, le=arrangement.MAX_BLEND_BARS)
+    bass_swap: bool = True
     over: OverBody | None = None
     loops: list[str] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_LOOPS)
     shots: list[ShotBody] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_SHOTS)
@@ -322,7 +323,7 @@ def _loops(remix: dict[str, Any]) -> dict[str, tuple[np.ndarray, float]]:
     for loop_id in dict.fromkeys(used):
         loop = loops.load(loop_id)
         if loop is None:
-            raise HTTPException(status_code=409, detail="a loop in this remix has been deleted")
+            continue  # Deleted from the library: the page plays the remix without it too.
         try:
             semitones = remix["loop_mix"].get(loop_id, {}).get("semitones", 0)
             _check_transpose(semitones)

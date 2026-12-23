@@ -103,12 +103,12 @@ def test_a_stem_has_its_own_level_in_a_clip():
     assert out[SR + SR // 2, 0] == pytest.approx(0.275, abs=1e-3)
 
 
-def _blended(b: dict, a: dict | None = None) -> np.ndarray:
+def _blended(b: dict, a: dict | None = None, stem: str = "drums") -> np.ndarray:
     """The level over two 4 s clips from different places, the second with `b`."""
     ones = np.ones((40 * SR, 2), dtype=np.float32) * 0.25
     clips = [_clip("a", 0, 4, **(a or {})), _clip("b", 10, 14, **b)]
     remix = arrangement.clean_remix({"id": "r1", "clips": clips})
-    return remix_render.render(lambda _: ones, ["drums"], list(range(31)), remix, sr=SR)[:, 0]
+    return remix_render.render(lambda _: ones, [stem], list(range(31)), remix, sr=SR)[:, 0]
 
 
 def test_a_blend_is_centred_on_the_join_and_keeps_the_length():
@@ -125,3 +125,11 @@ def test_a_blend_takes_half_a_clip_at_most_and_gives_way_to_a_fade():
     faded = _blended({"blend": 2}, {"fade_out": 1})
     assert faded[int(2.9 * SR)] == pytest.approx(0.25)
     assert faded[4 * SR - SR // 10] < 0.05
+
+
+def test_the_bass_changes_over_at_the_join_of_a_blend():
+    out = _blended({"blend": 2}, stem="bass")
+    near = int(0.01 * SR)
+    assert np.allclose(out[: 4 * SR - near], 0.25) and np.allclose(out[4 * SR + near :], 0.25)
+    both = _blended({"blend": 2, "bass_swap": False}, stem="bass")
+    assert both[int(3.5 * SR)] > 0.3

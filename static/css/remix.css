@@ -366,7 +366,7 @@ input[type="range"] { accent-color: var(--accent); }
 }
 @keyframes rx-spin { to { transform: rotate(360deg); } }
 .rx-toast {
-  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 90;
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 90; pointer-events: none;
   padding: 9px 14px; border-radius: 8px; background: var(--panel-3); border: 1px solid var(--border-strong);
   box-shadow: 0 10px 30px rgba(0,0,0,.45); color: var(--fg);
 }
@@ -387,6 +387,12 @@ input[type="range"] { accent-color: var(--accent); }
 @media (max-height: 880px) {
   body { overflow-y: auto; }
   .rx { height: auto; min-height: 100vh; grid-template-rows: auto auto auto auto auto minmax(190px, 1fr) minmax(200px, 27vh); }
+}
+/* A laptop: the songs' own waveforms give their height to the clip panel. */
+@media (max-height: 800px) {
+  .rx { grid-template-rows: auto auto auto auto auto minmax(170px, 1fr) minmax(200px, 27vh); }
+  .rx-src-wave-wrap { height: 46px; }
+  .rx-guest .rx-src-wave-wrap { height: 40px; }
 }
 
 @media (max-width: 1100px) {

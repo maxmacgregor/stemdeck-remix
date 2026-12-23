@@ -211,8 +211,8 @@ export function createSecondSong(app) {
 
   function renderSel(st = app.state()) {
     const start = sel?.[0] ?? 0;
-    el.vocals.textContent = `Use vocals from bar ${(sel ? start : vocalBar(st)) + 1}`;
-    el.instrumental.textContent = `Use instrumental from bar ${start + 1}`;
+    el.vocals.textContent = `Vocals from bar ${(sel ? start : vocalBar(st)) + 1}`;
+    el.instrumental.textContent = `Instrumental from bar ${start + 1}`;
     el.sel.classList.toggle("hidden", !sel);
     el.append.disabled = !sel;
     if (!sel || !st) return;

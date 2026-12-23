@@ -234,7 +234,9 @@ script.
 
 - Done: per-clip stem mutes, clip level, fades in and out, and a base mix per remix.
 - Done: a level for each stem in a clip (`clip.levels`, and `over.levels` for the second song),
-  and a blend from one clip into the next, up to 16 bars in the menu (`clip.blend`).
+  and a blend from one clip into the next, up to 16 bars in the menu (`clip.blend`). The bass
+  stems change over on the join instead of blending, so two basslines never play together
+  (`clip.bass_swap`, on unless turned off).
 
 ### 5. A second song: first pass done
 
@@ -255,6 +257,8 @@ script.
   count in place: half, double, tapped or typed (then fitted to the drums), slid, or bar 1 moved.
   It saves the same correction as the studio's grid editor, and clips stay on the same music
   (`static/js/remix/beatFix.js`, `recount`, `POST /api/jobs/{id}/tempo`).
+  That covers every remix of the corrected song, and every remix of the song on screen that has it
+  as its second song. Remixes of other songs that use it as their second song are not updated.
 - Done: the second song is turned up or down as a whole to be as loud as the first, by LUFS
   (`guest.gain_db`, `loudnessMatch`), when it is added or on **Match loudness** in the mixer.
 - Done: a rekordbox export (`app/pipeline/rekordbox.py`): a WAV in the `rekordbox` folder and
@@ -286,7 +290,7 @@ script.
 
 - Export a remix as a REAPER project with the clips already cut and placed (StemDeck can
   already export stems as a REAPER project).
-- Transitions such as filter sweeps, and swapping the bass partway through a blend.
+- Transitions such as filter sweeps.
 - Suggested 8- and 16-bar phrases.
 - Key change across a whole remix (a steady tempo is done).
 - Presets such as "DJ extended edit".

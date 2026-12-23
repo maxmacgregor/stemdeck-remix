@@ -41,6 +41,7 @@ export function fixBeat({ id, song, grid, why = "" }) {
     el.title.textContent = song.title || "Untitled";
     el.note.textContent = why || "Loading the song…";
     el.box.showModal();
+    for (const field of [el.bpm, el.tap]) field.disabled = true; // until the drums are there to match
     refresh();
     load(why);
   });
@@ -50,6 +51,7 @@ async function load(why) {
   const mine = open;
   const ok = await mine.player.load(mine.song.stems);
   if (open !== mine) return;
+  for (const field of [el.bpm, el.tap]) field.disabled = false;
   if (!ok) { el.note.textContent = "The song's sound could not be loaded."; return; }
   const drums = mine.player.samples("drums");
   if (drums) mine.hits = attacks(drums.data, drums.sampleRate);
@@ -199,7 +201,7 @@ function wire() {
   el.box.addEventListener("keydown", (e) => {
     if (e.target.matches("input")) { if (e.key === "Enter") e.target.blur(); return; }
     if (e.key === " " && e.target !== el.tap) { e.preventDefault(); togglePlay(); }
-    if (e.key.toLowerCase() === "t") tap();
+    if (e.key.toLowerCase() === "t" && !el.tap.disabled) tap();
   });
 }
 wire();

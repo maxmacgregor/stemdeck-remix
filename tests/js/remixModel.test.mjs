@@ -51,6 +51,8 @@ import {
   updateClip,
   recount,
   recountOver,
+  barBeats,
+  fitClips,
   addShot,
   loopToShots,
   loudnessMatch,
@@ -86,7 +88,7 @@ const clip = (id, a, b, extra = {}) => ({ ...makeClip({ from_bar: a, to_bar: b, 
 const ids = (clips) => clips.map((c) => c.id).join(",");
 
 test("a blend is a segment of its own, half either side of the join", () => {
-  const lay = layout([clip("a", 0, 4), clip("b", 4, 8, { blend: 1, mute: ["drums"] }), clip("c", 0, 4, { blend: 2, levels: { bass: -6 } })], STARTS);
+  const lay = layout([clip("a", 0, 4), clip("b", 4, 8, { blend: 1, bass_swap: false, mute: ["drums"] }), clip("c", 0, 4, { blend: 2, bass_swap: false, levels: { bass: -6 } })], STARTS);
   assert.deepEqual(lay.items.map((it) => it.blendIn), [0, 1, 2]);
   const segs = segments(lay);
   assert.deepEqual(segs.map((s) => [s.at, s.len, s.srcStart, s.with?.srcStart]), [
@@ -96,6 +98,16 @@ test("a blend is a segment of its own, half either side of the join", () => {
   assert.deepEqual([segs[1].cut, segs[1].with.cut, segs[3].cut, segs[3].with.cut], [false, false, true, true]);
   assert.equal(segs.at(-1).levels.bass, -6);
   assert.equal(segs.reduce((n, s) => n + s.len, 0), lay.total);
+});
+
+test("a blend that swaps the bass is cut at the join", () => {
+  const [, a, b] = segments(layout([clip("a", 0, 4), clip("b", 0, 4, { blend: 2 })], STARTS));
+  assert.deepEqual([a.at, a.len, a.bass, a.with.bass], [6, 2, true, false]);
+  assert.deepEqual([b.at, b.len, b.bass, b.with.bass], [8, 2, false, true]);
+  // The join itself is the bass's: everything else carries on through it.
+  assert.deepEqual([a.xOut, b.with.xIn, a.cut], [false, false, true]);
+  assert.deepEqual([a.ramp, b.with.ramp], [{ dir: "out", off: 0, len: 4 }, { dir: "in", off: 2, len: 4 }]);
+  assert.equal(b.with.srcStart, 0);
 });
 
 test("a blend takes half of each clip at most, and gives way to a fade", () => {
@@ -473,6 +485,33 @@ test("clips stay on the same music when the beats are counted again", () => {
   const over = { job_id: "ffffffffffff", from_bar: 2, skip: 0, stems: ["vocals"], gain_db: 0 };
   const [laid, plain] = recountOver([{ ...clips[0], over }, clips[1]], slow, fast);
   assert.deepEqual([laid.over.from_bar, laid.from_bar, plain], [4, 1, clips[1]]);
+});
+
+test("a second song and one-shots stay where they were when the beats are counted again", () => {
+  assert.deepEqual([barBeats(62, 62, 4), barBeats(62, 124, 4), barBeats(124, 124, 4), barBeats(88, 90, 3)], [4, 8, 4, 3]);
+  const slow = [0, 4, 8, 12, 16];
+  const fast = [0, 2, 4, 6, 8, 10, 12, 14, 16];
+  const over = (skip) => ({ job_id: "ffffffffffff", from_bar: 2, skip, stems: ["vocals"], gain_db: 0 });
+  const clips = [
+    makeClip({ from_bar: 1, to_bar: 3, over: over(4) }),
+    makeClip({ from_bar: 3, to_bar: 4, over: over(12), shots: [{ id: "aaaaaaaaaaaa", at: 2 }] }),
+  ];
+  const facts = (list) => list.map((c) => [c.over.skip, ...c.shots.map((s) => s.at)]);
+  // From 60 BPM to 120: twice as many beats for the same stretch.
+  assert.deepEqual(facts(recount(clips, slow, fast)), [[8], [24, 4]]);
+  // A remix at 120 all along had those beats already.
+  assert.deepEqual(facts(recount(clips.map((c, i) => ({ ...c, over: over([4, 20][i]) })), slow, fast, 8, 4)), [[4], [20, 2]]);
+  // The second song counted at half: its bar 4 (from 6 s) starts halfway through a bar.
+  const [half] = recountOver([{ ...clips[0], over: { ...over(1), from_bar: 3 } }], fast, slow);
+  assert.deepEqual([half.over.from_bar, half.over.skip], [1, 3]);
+});
+
+test("pasted clips keep only what the remix can play", () => {
+  const over = { job_id: "ffffffffffff", from_bar: 2, skip: 0, stems: ["vocals"], gain_db: 0 };
+  const c = makeClip({ from_bar: 0, to_bar: 2, mute: ["vocals"], over, loops: ["aaaaaaaaaaaa"] });
+  assert.deepEqual(fitClips([c], { bpm: 120, guestId: over.job_id }), [c]);
+  const [plain] = fitClips([c], { bpm: null });
+  assert.deepEqual([plain.over, plain.mute, plain.loops], [null, [], []]);
 });
 
 test("one-shots move with their clip, split with it, and are heard only inside it", () => {

@@ -40,6 +40,7 @@ def test_a_clip_is_cleaned_to_its_known_fields():
         "fade_in": 0.0,
         "fade_out": 0.0,
         "blend": 0.0,
+        "bass_swap": True,
         "over": None,
         "loops": [],
         "shots": [],

@@ -364,6 +364,7 @@ def clean_clip(raw: Any) -> dict[str, Any] | None:
         "fade_in": round(fade_in, 3),
         "fade_out": round(fade_out, 3),
         "blend": round(max(0.0, min(MAX_BLEND_BARS, _finite(raw.get("blend"), 0.0))), 3),
+        "bass_swap": raw.get("bass_swap") is not False,
         "over": clean_over(raw.get("over")),
         "loops": clean_loops(raw.get("loops")),
         "shots": clean_shots(raw.get("shots")),

@@ -126,7 +126,9 @@ def test_a_remix_exports_with_its_loops(client, jobs_dir, tmp_path):  # noqa: F8
     assert max(abs(x) for x in _onsets(out, times)) < 0.004
 
     client.delete(f"/api/loops/{loop['id']}")
-    assert client.get(f"{remixes}/{made['id']}/export.wav").status_code == 409
+    # The page plays the remix without a deleted loop, and so does the export.
+    gone = client.get(f"{remixes}/{made['id']}/export.wav")
+    assert gone.status_code == 200 and np.abs(_decode(gone.content, ".wav", tmp_path)).max() < 1e-3
     # Without a steady tempo there is nothing to repeat a loop against.
     plain = client.post(remixes, json={"clips": clips}).json()
     assert plain["clips"][1]["loops"] == []

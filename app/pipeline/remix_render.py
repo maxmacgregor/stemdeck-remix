@@ -12,7 +12,8 @@ remix is exactly as long as its clips added up, and the page's player
 length and the same times.
 
 A clip's `blend` makes the join into it that many bars long instead. Each clip
-then plays on past its own end, or starts before its own start, by half of it.
+then plays on past its own end, or starts before its own start, by half of it. With `bass_swap` the bass stems
+keep the short crossfade, so one bassline takes over from the other on the join.
 
 Stems are decoded and mixed one at a time, so memory holds one stem and the
 result, not every stem at once.
@@ -47,6 +48,7 @@ SAMPLE_RATE = 44100
 CROSSFADE_SEC = 0.012
 # Leaves a hair of room under full scale after the peak guard below.
 PEAK_CEILING = 0.989
+BASS = frozenset({"bass"})
 
 
 def _db_to_gain(db: float) -> float:
@@ -161,6 +163,10 @@ def _join_width(clips: list[dict[str, Any]], lengths: list[int], half: int) -> i
         bar = lengths[1] / max(1, after["to_bar"] - after["from_bar"])
         wide = min(int(round(after["blend"] * bar / 2)), lengths[0] // 2, lengths[1] // 2)
         return max(1, wide)
+    return _short_join(lengths, half)
+
+
+def _short_join(lengths: list[int], half: int) -> int:
     return min(half, lengths[0] // 4, lengths[1] // 4)
 
 
@@ -206,6 +212,12 @@ def render(
     # there (a cut) or carries straight on in the original (a split clip played
     # back in order, perhaps with a stem muted from the split on).
     widths = [_join_width(clips[i : i + 2], lengths[i : i + 2], half) for i in range(last)]
+    bass_widths = [
+        min(widths[i], _short_join(lengths[i : i + 2], half))
+        if clips[i + 1].get("bass_swap", True)
+        else widths[i]
+        for i in range(last)
+    ]
     cuts = [abs(spans[i][1] - spans[i + 1][0]) > 1e-9 for i in range(last)]
 
     # The same for the second song: where each clip starts in it, or None.
@@ -230,41 +242,54 @@ def render(
     over_src = 0
     for i, clip in enumerate(clips):
         length = lengths[i]
-        pre = widths[i - 1] if i > 0 else 0
-        post = widths[i] if i < last else 0
         bar = length / max(1, clip["to_bar"] - clip["from_bar"])
-        env = _clip_envelope(
-            clip,
-            length,
-            pre,
-            post,
-            bar,
-            cut_in=i > 0 and cuts[i - 1],
-            cut_out=i < last and cuts[i],
-        )
+
+        def lay(
+            names: frozenset[str],
+            src: int,
+            cut_in: bool,
+            cut_out: bool,
+            gain: float,
+            levels: dict[str, float],
+            *,
+            i: int = i,
+            length: int = length,
+            bar: float = bar,
+            at: int = cursor,
+        ) -> list[_Piece]:
+            """The clip's stretch of one song, its bass apart where it joins on its own."""
+            sides = [
+                (w[i - 1] if i > 0 else 0, w[i] if i < last else 0) for w in (widths, bass_widths)
+            ]
+            groups = [(names, sides[0])]
+            if sides[0] != sides[1]:
+                groups = [(names - BASS, sides[0]), (names & BASS, sides[1])]
+            return [
+                _Piece(
+                    group,
+                    src - pre,
+                    at - pre,
+                    gain * _clip_envelope(clips[i], length, pre, post, bar, cut_in, cut_out),
+                    levels,
+                )
+                for group, (pre, post) in groups
+                if group
+            ]
+
         kept = frozenset(stems) - frozenset(clip["mute"])
-        pieces.append(_Piece(kept, bounds[i][0] - pre, cursor - pre, env, clip.get("levels", {})))
+        cut_in, cut_out = i > 0 and cuts[i - 1], i < last and cuts[i]
+        pieces += lay(kept, bounds[i][0], cut_in, cut_out, 1.0, clip.get("levels", {}))
         start = overs[i]
         if start is not None:
-            env = _clip_envelope(
-                clip,
-                length,
-                pre,
-                post,
-                bar,
-                cut_in=i > 0 and over_cut(i - 1),
-                cut_out=i < last and over_cut(i),
-            )
-            env *= _db_to_gain(clip["over"]["gain_db"])
-            env *= _db_to_gain(remix["guest"].get("gain_db", 0.0))
+            over = clip["over"]
+            gain = _db_to_gain(over["gain_db"]) * _db_to_gain(remix["guest"].get("gain_db", 0.0))
+            cut_in, cut_out = i > 0 and over_cut(i - 1), i < last and over_cut(i)
             # Carrying on, it is read from the very next sample: rounding each
             # clip's start on its own could slip one, and comb the crossfade.
             if i == 0 or over_cut(i - 1):
                 over_src = int(round(start * sr))
-            names = frozenset(clip["over"]["stems"])
-            over_pieces.append(
-                _Piece(names, over_src - pre, cursor - pre, env, clip["over"].get("levels", {}))
-            )
+            names = frozenset(over["stems"])
+            over_pieces += lay(names, over_src, cut_in, cut_out, gain, over.get("levels", {}))
         over_src += length
         cursor += length
     out = np.zeros((cursor, 2), dtype=np.float32)

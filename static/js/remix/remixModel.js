@@ -301,6 +301,7 @@ export function segments(lay) {
       gain: dbToGain(it.clip.gain_db || 0),
       levels: it.clip.levels || {},
       blendIn: it.blendIn,
+      bassSwap: it.clip.bass_swap !== false,
       fadeIn: Math.min(it.len, (it.clip.fade_in || 0) * barSec),
       fadeOut: Math.min(it.len, (it.clip.fade_out || 0) * barSec),
       xIn: it.xIn,
@@ -329,30 +330,45 @@ export function segments(lay) {
  * Cut segments up around their blends: each on its own, then the two together
  * from half the blend before the join to half after, the later one as `with`.
  * A piece knows which part of its clip it is (`part`: { off, len }), for the
- * clip's own fades, and in a blend whether it comes or goes (`ramp`).
+ * clip's own fades, and in a blend whether it comes or goes (`ramp`: { dir, off, len }).
+ *
+ * Where the bass is swapped, the blend is two pieces that meet at the join. `bass`
+ * says which song's bass sounds in each: it plays level, and changes over at the join.
  */
 function blendPieces(segs) {
   if (!segs.some((s) => s.blendIn)) return segs;
-  const cut = (s, from, to, ramp = null) => ({
-    ...s,
-    at: s.at + from,
-    len: to - from,
-    srcStart: s.srcStart + from,
-    part: { off: from, len: s.len },
-    ramp,
-    // Inside the clip the music carries straight on; the clip's own joins are the ramp's to shape.
-    xIn: from === 0 && s.xIn,
-    xOut: to === s.len && s.xOut,
-    over: s.over && { ...s.over, srcStart: s.over.srcStart + from, xIn: from === 0 && s.over.xIn, xOut: to === s.len && s.over.xOut, cut: ramp && s.over[ramp === "in" ? "xIn" : "xOut"] },
-    loops: s.loops.map((l) => ({ ...l, srcStart: l.srcStart + from, xIn: from === 0 && l.xIn, xOut: to === s.len && l.xOut, cut: ramp && l[ramp === "in" ? "xIn" : "xOut"] })),
-    cut: ramp && s[ramp === "in" ? "xIn" : "xOut"],
-  });
+  const cut = (s, from, to, ramp = null) => {
+    const first = !ramp && from === 0;
+    const last = !ramp && to === s.len;
+    return {
+      ...s,
+      at: s.at + from,
+      len: to - from,
+      srcStart: s.srcStart + from,
+      part: { off: from, len: s.len },
+      ramp,
+      // Inside the clip the music carries straight on; the clip's own joins are the ramp's to shape.
+      xIn: first && s.xIn,
+      xOut: last && s.xOut,
+      over: s.over && { ...s.over, srcStart: s.over.srcStart + from, xIn: first && s.over.xIn, xOut: last && s.over.xOut, cut: ramp && s.over[ramp.dir === "in" ? "xIn" : "xOut"] },
+      loops: s.loops.map((l) => ({ ...l, srcStart: l.srcStart + from, xIn: first && l.xIn, xOut: last && l.xOut, cut: ramp && l[ramp.dir === "in" ? "xIn" : "xOut"] })),
+      cut: ramp && s[ramp.dir === "in" ? "xIn" : "xOut"],
+    };
+  };
   const out = [];
   segs.forEach((s, i) => {
     const next = segs[i + 1];
     const b = next?.blendIn || 0;
     if (s.len - b - s.blendIn > 1e-6) out.push(cut(s, s.blendIn, s.len - b));
-    if (b) out.push({ ...cut(s, s.len - b, s.len + b, "out"), with: cut(next, -b, b, "in") });
+    if (!b) return;
+    const blend = (from, to, extra, withExtra) => {
+      const ramp = (dir) => ({ dir, off: from + b, len: 2 * b });
+      out.push({ ...cut(s, s.len + from, s.len + to, ramp("out")), ...extra, with: { ...cut(next, from, to, ramp("in")), ...withExtra } });
+    };
+    if (next.bassSwap) {
+      blend(-b, 0, { bass: true }, { bass: false });
+      blend(0, b, { bass: false }, { bass: true });
+    } else blend(-b, b);
   });
   return out;
 }
@@ -381,6 +397,7 @@ export function makeClip(fields) {
     fade_out: 0,
     levels: {},
     blend: 0,
+    bass_swap: true,
     over: null,
     loops: [],
     shots: [],
@@ -455,6 +472,13 @@ export const cloneClips = (clips) => clips.map((c) => ({ ...c, mute: [...(c.mute
 export function insertClips(clips, index, added) {
   const at = Math.max(0, Math.min(clips.length, index));
   return [...clips.slice(0, at), ...added, ...clips.slice(at)];
+}
+
+/** Clips as a remix at `bpm` with the second song `guestId` can play them: one of another song's goes, and what it replaced is back. */
+export function fitClips(clips, { bpm, guestId }) {
+  const strangers = clips.filter((c) => c.over && c.over.job_id !== guestId).map((c) => c.id);
+  const kept = clearOver(clips, strangers);
+  return bpm == null ? kept.map((c) => ({ ...c, loops: [], shots: [] })) : kept;
 }
 
 export function removeClips(clips, ids) {
@@ -878,30 +902,60 @@ export function barsLabel(n) {
 
 // ─── After a song's beats are corrected ──────────────────────
 
-/** Clips made on the bars `from`, on the same music once the bars are `to`. Bars are matched by time. */
-export function recount(clips, from, to) {
+const thousandths = (x) => Math.round(x * 1000) / 1000;
+
+/**
+ * How many beats at `bpm` one bar of a song takes once it is set to that tempo.
+ * A song counted at half the tempo keeps its speed, so its bars take twice as many.
+ */
+export function barBeats(songBpm, bpm, beatsPerBar) {
+  if (!(songBpm > 0) || !(bpm > 0)) return beatsPerBar;
+  const off = (k) => Math.abs(Math.log(songBpm / (k * bpm)));
+  return beatsPerBar / [0.5, 1, 2].reduce((x, y) => (off(y) < off(x) ? y : x));
+}
+
+/** The bar line of `starts` nearest `t`, never the end of the last bar. */
+const nearestStart = (starts, t) => Math.min(starts.length - 2, nearestBar(starts, t));
+
+/**
+ * Clips made on the bars `from`, on the same music once the bars are `to`. Bars are
+ * matched by time. `was` and `now` are the remix's beats in one of each (barBeats).
+ */
+export function recount(clips, from, to, was = 4, now = 4) {
   const n = to.length - 1;
-  const bar = (k) => {
-    const t = from[Math.min(from.length - 1, k)];
-    let best = 0;
-    for (let i = 1; i <= n; i++) if (Math.abs(to[i] - t) < Math.abs(to[best] - t)) best = i;
-    return best;
-  };
-  return clips.map((c) => {
-    const a = Math.min(n - 1, bar(c.from_bar));
-    const b = Math.max(a + 1, bar(c.to_bar));
-    const scale = (b - a) / Math.max(1, c.to_bar - c.from_bar);
-    // Twice the bars is twice the beats, with as many in each bar as before.
-    const shots = (c.shots || []).map((s) => ({ ...s, at: Math.round(s.at * scale * 1000) / 1000 }));
-    return { ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * scale, fade_out: c.fade_out * scale, blend: (c.blend || 0) * scale, shots };
+  const time = (k) => from[Math.min(from.length - 1, k)];
+  // How many times as many beats the song has now; a hair either way is not a recount.
+  const all = (n * now) / ((from.length - 1) * was);
+  const times = Math.abs(all - 1) < 0.03 ? 1 : all;
+  const out = [];
+  clips.forEach((c, i) => {
+    const a = nearestStart(to, time(c.from_bar));
+    const b = Math.max(a + 1, nearestBar(to, time(c.to_bar)));
+    const bars = (b - a) / Math.max(1, c.to_bar - c.from_bar);
+    const shots = (c.shots || []).map((s) => ({ ...s, at: thousandths((s.at * bars * now) / was) }));
+    let { over } = c;
+    if (over) {
+      // What ran on from the clip before still does. The rest is as far into the second song as it was.
+      const prev = clips[i - 1];
+      const ran = prev?.over && prev.over.from_bar === over.from_bar
+        && Math.abs(prev.over.skip + (prev.to_bar - prev.from_bar) * was - over.skip) < 0.01;
+      const done = out[i - 1];
+      over = { ...over, skip: ran ? thousandths(done.over.skip + (done.to_bar - done.from_bar) * now)
+        : times === 1 ? over.skip : Math.round(over.skip * times) };
+    }
+    out.push({ ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * bars, fade_out: c.fade_out * bars, blend: (c.blend || 0) * bars, shots, over });
   });
+  return out;
 }
 
 /** The same for what clips play from the second song, whose bars went from `from` to `to`. */
-export function recountOver(clips, from, to) {
+export function recountOver(clips, from, to, now = 4) {
   return clips.map((c) => {
     if (!c.over) return c;
-    const [moved] = recount([{ from_bar: c.over.from_bar, to_bar: c.over.from_bar + 1, fade_in: 0, fade_out: 0 }], from, to);
-    return { ...c, over: { ...c.over, from_bar: moved.from_bar } };
+    const t = from[Math.min(from.length - 1, c.over.from_bar)];
+    const bar = nearestStart(to, t);
+    // An old bar line can fall inside a new bar: that many beats in, then.
+    const inside = Math.round(((t - to[bar]) / (to[bar + 1] - to[bar])) * now);
+    return { ...c, over: { ...c.over, from_bar: bar, skip: thousandths(c.over.skip + inside) } };
   });
 }
