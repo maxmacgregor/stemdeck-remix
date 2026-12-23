@@ -7,6 +7,8 @@ import json
 import struct
 import subprocess
 from pathlib import Path
+from urllib.parse import unquote
+from xml.etree import ElementTree
 
 import numpy as np
 import pytest
@@ -16,7 +18,7 @@ from app.core import registry as _registry
 from app.core.config import ffmpeg_executable
 from app.core.models import Job
 from app.main import app
-from app.pipeline import remix_render
+from app.pipeline import rekordbox, remix_render
 
 SONG = "a1b2c3d4e5f6"
 SR = 44100
@@ -270,6 +272,40 @@ def test_an_mp3_has_a_cue_at_each_part_and_a_steady_grid(client, jobs_dir):
 def test_the_nudge_moves_the_second_song_later():
     over = {"from_bar": 1, "skip": 2.0}
     assert remix_render.over_start(over, [0.0, 2.0, 4.0], 120.0, 30) == pytest.approx(2.97)
+
+
+def test_a_rekordbox_export_describes_the_file_it_writes(client, jobs_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(rekordbox, "FOLDER", tmp_path / "re kord")
+    _song(jobs_dir)
+    clips = [
+        _clip("a", 0, 1, label="Intro", color="#ff8000"),
+        _clip("b", 2, 4, label="Drop & roll"),
+    ]
+    made = [
+        client.post(
+            f"/api/jobs/{SONG}/remixes", json={"name": n, "bpm": 120, "clips": clips}
+        ).json()
+        for n in ("One", "Two")
+    ]
+    for remix in (made[0], made[1], made[0]):  # exporting again replaces the first
+        res = client.post(f"/api/jobs/{SONG}/remixes/{remix['id']}/rekordbox")
+        assert res.status_code == 200, res.text
+    root = ElementTree.parse(res.json()["library"]).getroot()
+    tracks = root.findall("COLLECTION/TRACK")
+    assert len(tracks) == 2 == len(root.findall("PLAYLISTS/NODE/NODE/TRACK"))
+    track = next(t for t in tracks if "One" in t.get("Name"))
+    path = unquote(track.get("Location").removeprefix("file://localhost"))
+    assert Path(path).is_file() and path == res.json()["file"]
+    assert track.find("TEMPO").attrib == {
+        "Inizio": "0.000",
+        "Bpm": "120.00",
+        "Metro": "4/4",
+        "Battito": "1",
+    }
+    marks = track.findall("POSITION_MARK")
+    hot = [(m.get("Name"), m.get("Start"), m.get("Num")) for m in marks if m.get("Num") != "-1"]
+    assert hot == [("Intro", "0.000", "0"), ("Drop & roll", "2.000", "1")]
+    assert (marks[0].get("Red"), marks[0].get("Green"), marks[0].get("Blue")) == ("255", "128", "0")
 
 
 def test_a_song_without_a_beat_grid_still_exports(client, jobs_dir, tmp_path):

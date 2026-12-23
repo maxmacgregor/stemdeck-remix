@@ -150,6 +150,9 @@ button { font: inherit; color: inherit; }
 .rx-guest .rx-src-wave-wrap { height: 52px; }
 .rx-guest.empty .rx-panel-head { padding-bottom: 8px; }
 .rx-nudge { width: 62px; height: 24px; font-family: var(--font-mono); }
+.rx-rb { width: 560px; max-width: 92vw; line-height: 1.5; }
+.rx-rb code { font-family: var(--font-mono); font-size: 12px; color: var(--accent); overflow-wrap: anywhere; user-select: all; }
+.rx-rb li { margin: 6px 0; }
 .rx-steady-bpm { width: 72px; height: 24px; font-family: var(--font-mono); }
 .rx-picker { width: 560px; max-width: 92vw; }
 .rx-picker .rx-input { width: 100%; }

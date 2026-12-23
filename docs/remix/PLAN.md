@@ -238,10 +238,27 @@ script.
   a beat grid, in Serato's tags (`app/pipeline/serato_tags.py`), which Mixxx reads too. Not
   yet opened in either.
 - Not checked yet: real separated songs. It has only been tried on synthetic ones.
-- Not yet: dragging the second song's sections into the arrangement as clips of their own, a
-  steady tempo more than 25% from a song's own, and cue points for rekordbox, Traktor or WAV.
+- Done: the second song's sections (8-bar phrases when it has none) dragged into the arrangement
+  as clips of their own. Such a clip still names bars of the first song, to set its length, with
+  every stem muted.
+- Done, for getting on beat: a new remix's bar 1 is where the detector mostly heard bars begin
+  (`suggest_grid`), a click plays on either song or the remix, and adding a second song measures
+  how far each song's drums sit from its beats and nudges it so they hit together
+  (`static/js/remix/beatAlign.js`, `guest.nudge_ms`).
+- Done: a rekordbox export (`app/pipeline/rekordbox.py`): a WAV in the `rekordbox` folder and
+  `stemdeck.xml` beside it, with cues and beat grid. Not yet opened in rekordbox.
+- Not yet: a steady tempo more than 25% from a song's own, matching the two songs' loudness,
+  and cue points for Traktor.
 
-### 6. Later ideas
+### 6. Sound loops: first pass done
+
+- Done: bring in loops of your own (`app/core/loops.py`), matched to the remix's tempo and
+  repeated under the clips that name them (`clip.loops`), with a level each (`loop_mix`). They
+  belong to the library, not to a song. Their length comes from a tempo in the file name, or the
+  power of two nearest the remix's tempo, and can be changed.
+- Not yet: moving a loop's key, and one-shot sounds that play once.
+
+### 7. Later ideas
 
 - Export a remix as a REAPER project with the clips already cut and placed (StemDeck can
   already export stems as a REAPER project).

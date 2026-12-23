@@ -5,6 +5,7 @@ POST   /api/jobs/{id}/remixes                 make a remix
 PUT    /api/jobs/{id}/remixes/{rid}           replace one (the editor autosaves through this)
 DELETE /api/jobs/{id}/remixes/{rid}
 GET    /api/jobs/{id}/remixes/{rid}/export.{wav,mp3}
+POST   /api/jobs/{id}/remixes/{rid}/rekordbox  the same, into the rekordbox folder on this computer
 POST   /api/jobs/{id}/steady                  the song's stems at a steady tempo (app/pipeline/steady.py)
 GET    /api/jobs/{id}/steady/{key}/{stem}.flac
 """
@@ -31,7 +32,7 @@ from app.core import arrangement, loops
 from app.core.config import JOB_ID_RE, JOBS_DIR, STEM_NAMES
 from app.core.registry import get as registry_get
 from app.core.stem_files import stem_url
-from app.pipeline import loop_audio, remix_render, serato_tags, steady
+from app.pipeline import loop_audio, rekordbox, remix_render, serato_tags, steady
 from app.pipeline.audio_encoders import transpose_export
 from app.pipeline.grid_lock import LockError
 
@@ -322,8 +323,7 @@ def _unlink(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
-@router.get("/{job_id}/remixes/{remix_id}/export.{ext}")
-async def export_remix(job_id: str, remix_id: str, ext: Literal["wav", "mp3"]) -> FileResponse:
+def _exportable(job_id: str, remix_id: str) -> tuple[Any, Path, dict[str, Any]]:
     _check_remix_id(remix_id)
     job, job_dir = _job_dir(job_id)
     remix = arrangement.get_remix(job_dir, remix_id)
@@ -331,6 +331,46 @@ async def export_remix(job_id: str, remix_id: str, ext: Literal["wav", "mp3"]) -
         raise HTTPException(status_code=404, detail="remix not found")
     if not remix["clips"]:
         raise HTTPException(status_code=422, detail="the remix has no clips")
+    return job, job_dir, remix
+
+
+@router.post("/{job_id}/remixes/{remix_id}/rekordbox")
+def export_to_rekordbox(job_id: str, remix_id: str) -> dict:
+    """Render into the rekordbox folder on this computer, with cues and beat grid."""
+    job, job_dir, remix = _exportable(job_id, remix_id)
+    # The ids keep two remixes with one name apart, and a second export in place of the first.
+    stem = Path(_filename(job.title, remix["name"], "wav")).stem
+    out = rekordbox.FOLDER / f"{stem} ({job_id[:4]}{remix_id[:4]}).wav"
+    temp = out.with_name(f".{remix_id}.tmp")
+    tags = _tags(job, remix)
+    try:
+        audio, cues = _render(job_id, job, job_dir, remix)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        remix_render.encode(audio, temp, "wav", tags=tags)
+        os.replace(temp, out)
+        library = rekordbox.add(
+            rekordbox.Song(
+                path=out,
+                name=tags["title"],
+                artist=tags.get("artist", ""),
+                key=tags.get("TKEY", ""),
+                seconds=len(audio) / remix_render.SAMPLE_RATE,
+                bpm=remix["bpm"],
+                beats_per_bar=remix["grid"]["beats_per_bar"],
+                cues=cues,
+            )
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.exception("failed to export remix %s of %s for rekordbox", remix_id, job_id)
+        raise HTTPException(status_code=500, detail="failed to render the remix") from exc
+    finally:
+        temp.unlink(missing_ok=True)
+    return {"file": str(out), "library": str(library)}
+
+
+@router.get("/{job_id}/remixes/{remix_id}/export.{ext}")
+async def export_remix(job_id: str, remix_id: str, ext: Literal["wav", "mp3"]) -> FileResponse:
+    job, job_dir, remix = _exportable(job_id, remix_id)
 
     fd, name = tempfile.mkstemp(prefix="stemdeck-remix-", suffix=f".{ext}")
     os.close(fd)

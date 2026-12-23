@@ -85,4 +85,34 @@ test.describe("remix: a second song", () => {
     await loaded(page);
     await expect(bpm).toHaveValue(before);
   });
+
+  test("a sound loop is brought in, put under a clip, and exported for rekordbox", async ({ page, request }) => {
+    await page.goto(`/remix.html?job=${JOB_ID}`);
+    await loaded(page);
+    await page.locator("#rxNew").click();
+    await loaded(page);
+    // Two seconds of a 16-bit mono tone: four beats at the song's 120 BPM.
+    const pcm = Buffer.alloc(44 + 2 * 88200);
+    pcm.write("RIFF", 0); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write("WAVEfmt ", 8);
+    pcm.writeUInt32LE(16, 16); pcm.writeUInt16LE(1, 20); pcm.writeUInt16LE(1, 22);
+    pcm.writeUInt32LE(44100, 24); pcm.writeUInt32LE(88200, 28); pcm.writeUInt16LE(2, 32); pcm.writeUInt16LE(16, 34);
+    pcm.write("data", 36); pcm.writeUInt32LE(2 * 88200, 40);
+    for (let i = 0; i < 88200; i++) pcm.writeInt16LE(Math.round(6000 * Math.sin(i / 20)), 44 + 2 * i);
+    await page.locator("#rxLoopFile").setInputFiles({ name: "Tone 120bpm.wav", mimeType: "audio/wav", buffer: pcm });
+    await expect(page.locator(".rx-loop-chip")).toHaveText("Tone 120bpm");
+
+    await page.locator(".rx-clip").first().click();
+    await page.locator("#rxLoopLay").click();
+    await expect(page.locator(".rx-loop-badge")).toHaveText("Tone 120bpm");
+    await expect(page.locator("#rxSteady")).toBeChecked(); // loops need one
+    await expect(page.locator("#rxSave")).toHaveText("Saved");
+    await expect.poll(() => page.evaluate(() => window.__remix.player.stems().some((n) => n.startsWith("l:")))).toBe(true);
+
+    await page.locator("#rxExport").click();
+    await page.locator("#rxRekordbox").click();
+    await expect(page.locator("#rxRb")).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("#rxRbLibrary")).toContainText("stemdeck.xml");
+
+    for (const loop of await (await request.get("/api/loops")).json()) await request.delete(`/api/loops/${loop.id}`);
+  });
 });

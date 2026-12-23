@@ -2184,6 +2184,22 @@ function exportRemix(ext) {
   });
 }
 
+async function exportToRekordbox() {
+  el.exportMenu.classList.add("hidden");
+  if (!S.current.clips.length) { toast("Add some clips first"); return; }
+  await flushSave();
+  toast("Rendering the remix…", { ms: 60000 });
+  try {
+    const out = await api(`/api/jobs/${S.jobId}/remixes/${S.current.id}/rekordbox`, { method: "POST" });
+    el.toast.classList.add("hidden");
+    $("rxRbFile").textContent = out.file;
+    $("rxRbLibrary").textContent = out.library;
+    $("rxRb").showModal();
+  } catch (e) {
+    toast(`Export failed: ${e.message}`, { error: true, ms: 7000 });
+  }
+}
+
 const couldNotOpen = (e) => toast(`Could not open the remix: ${e.message}`, { error: true, ms: 6000 });
 
 function wireTop() {
@@ -2219,6 +2235,7 @@ function wireTop() {
     const ext = e.target.closest("[data-ext]")?.dataset.ext;
     if (ext) exportRemix(ext);
   });
+  $("rxRekordbox").addEventListener("click", exportToRekordbox);
   document.addEventListener("pointerdown", (e) => {
     if (!e.target.closest(".rx-export")) el.exportMenu.classList.add("hidden");
     if (!e.target.closest("#rxCtx")) hideCtx();

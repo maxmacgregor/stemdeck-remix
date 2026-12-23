@@ -38,6 +38,7 @@
           <div class="rx-menu hidden" id="rxExportMenu" role="menu">
             <button type="button" role="menuitem" data-ext="wav">WAV <span>lossless</span></button>
             <button type="button" role="menuitem" data-ext="mp3">MP3 <span>320 kbps</span></button>
+            <button type="button" role="menuitem" id="rxRekordbox">rekordbox <span>with cues and grid</span></button>
           </div>
         </div>
       </header>
@@ -212,6 +213,19 @@
         <input id="rxPickerSearch" class="rx-input" type="search" placeholder="Search your library" aria-label="Search your library" />
         <div class="rx-picker-list" id="rxPickerList"></div>
         <button class="rx-btn" id="rxPickerCancel" type="button">Cancel</button>
+      </dialog>
+
+      <dialog class="rx-help rx-rb" id="rxRb" aria-labelledby="rxRbHead">
+        <h3 id="rxRbHead">Ready for rekordbox</h3>
+        <p>The remix was saved on the computer running StemDeck, with a cue at each part and, at a steady tempo, its beat grid:</p>
+        <p><code id="rxRbFile"></code></p>
+        <p>The first time, in rekordbox:</p>
+        <ol>
+          <li>Under <b>Preferences → View → Layout</b>, turn on <b>rekordbox xml</b>.</li>
+          <li>Under <b>Preferences → Advanced → Database</b>, set <b>Imported Library</b> in the rekordbox xml section to:<br /><code id="rxRbLibrary"></code></li>
+        </ol>
+        <p>Then open <b>rekordbox xml</b> in the tree on the left, find <b>StemDeck remixes</b>, right-click the song and import it.</p>
+        <form method="dialog"><button class="rx-btn">Close</button></form>
       </dialog>
 
       <dialog class="rx-help" id="rxHelp">
