@@ -86,6 +86,26 @@ test.describe("remix: a second song", () => {
     await expect(bpm).toHaveValue(before);
   });
 
+  test("a miscounted song is put right without leaving the screen, and put back", async ({ page }) => {
+    await page.goto(`/remix.html?job=${JOB_ID}`);
+    await loaded(page);
+    await page.locator("#rxNew").click();
+    await loaded(page);
+    const bpm = page.locator("#rxBpm");
+    const before = await bpm.textContent();
+    await page.locator("#rxFix").click();
+    await expect(page.locator("#rxBeatNote")).toContainText("Press play");
+    await expect(page.locator("#rxBeatSave")).toBeDisabled(); // nothing changed yet
+    await page.locator("#rxBeatHalf").click();
+    await page.locator("#rxBeatSave").click();
+    await expect(bpm).toHaveText(`${Math.round(parseInt(before, 10) / 2)} BPM`);
+    await loaded(page);
+
+    await page.locator("#rxFix").click();
+    await page.locator("#rxBeatReset").click();
+    await expect(bpm).toHaveText(before);
+  });
+
   test("a sound loop is brought in, put under a clip, and exported for rekordbox", async ({ page, request }) => {
     await page.goto(`/remix.html?job=${JOB_ID}`);
     await loaded(page);

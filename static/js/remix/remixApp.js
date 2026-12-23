@@ -17,6 +17,7 @@ import {
   barCount,
   barsLabel,
   barStarts,
+  canStretch,
   beatClicks,
   beatCounter,
   clampBars,
@@ -56,10 +57,14 @@ import {
   splitClipsInHalf,
   splitRange,
   steadyClicks,
+  recount,
+  recountOver,
   steadyStarts,
+  tempoChange,
   updateClip,
 } from "./remixModel.js";
 import { hitOffset, nudgeBetween } from "./beatAlign.js";
+import { fixBeat, songBars } from "./beatFix.js";
 import { createLoopShelf } from "./loopShelf.js";
 import { createRemixPlayer, GUEST, LOOP } from "./remixPlayer.js";
 import { createSecondSong } from "./secondSong.js";
@@ -2263,6 +2268,7 @@ function wireTop() {
     el.snap.blur(); // give the keys back to the editor
     if (S.current) renderArrangement();
   });
+  $("rxFix").addEventListener("click", fixHostBeat);
   el.steady.addEventListener("change", () => setTempo(el.steady.checked ? Math.round(songTempo()) : null));
   el.steadyBpm.addEventListener("change", () => {
     const bpm = Math.round(Number(el.steadyBpm.value) * 10) / 10;
@@ -2299,6 +2305,90 @@ function wireTop() {
     });
   });
   window.addEventListener("pagehide", () => { if (el.save.textContent === "Saving…") flushSave({ keepalive: true }); });
+}
+
+// ─── Putting a song's beat right ─────────────────────────────
+
+/** Open the Fix beat window for a song and save what comes of it. Returns the song as it is now, or null. */
+async function correctBeat(id, song, grid, why) {
+  player.pause();
+  updatePlayButton();
+  const fix = await fixBeat({ id, song, grid, why });
+  if (!fix) return null;
+  const bars = fix.grid && [{ beat: fix.grid.downbeat, beats_per_bar: fix.grid.beats_per_bar }];
+  await (fix.reset
+    ? api(`/api/jobs/${id}/beats`, { method: "DELETE" })
+    : api(`/api/jobs/${id}/beats`, { method: "PATCH", body: JSON.stringify({ beats: fix.beats.map((t) => Math.round(t * 1e6) / 1e6), bars }) }));
+  await api(`/api/jobs/${id}/tempo`, { method: "POST" });
+  const fresh = (await api(`/api/jobs/${id}/remixes`)).song;
+  return { song: fresh, grid: fix.grid ?? fresh.grid };
+}
+
+/** The first song's beat. Every remix of it is moved to the new bars, on the same music. */
+async function fixHostBeat() {
+  const old = S.song;
+  try {
+    await flushSave();
+    const fixed = await correctBeat(S.jobId, { ...S.song, beats: S.beats, duration: songDuration() }, S.current.grid);
+    if (!fixed) return;
+    const was = Math.round(songTempo());
+    const oldBars = (grid) => songBars({ ...old, beats: S.beats, duration: songDuration() }, grid);
+    const song = { ...fixed.song, duration: fixed.song.duration || songDuration() };
+    const moved = (r) => {
+      const grid = r.id === S.current.id ? fixed.grid : { ...cleanGrid(r.grid), downbeat: fixed.grid.downbeat };
+      return { ...r, grid, clips: recount(r.clips, oldBars(r.grid), songBars(song, grid)) };
+    };
+    const remixes = S.remixes.map(moved);
+    S.song = song;
+    S.beats = song.beats;
+    const now = Math.round(songTempo());
+    // A remix that was at the song's own tempo stays at it.
+    for (const r of remixes) if (r.bpm === was || tempoOut(r.bpm)) r.bpm = now;
+    S.remixes = await Promise.all(remixes.map((r) => api(`/api/jobs/${S.jobId}/remixes/${r.id}`, { method: "PUT", body: JSON.stringify(r) })));
+    S.hostDeck = null;
+    el.bpm.textContent = bpmText();
+    await openRemix(S.remixes.find((r) => r.id === S.current.id));
+    // Its drums may now sit elsewhere against its beats, so line the second song up again.
+    const ms = S.guest ? measureNudge() : null;
+    if (ms != null && ms !== S.current.guest.nudge_ms) {
+      S.current.guest = { ...S.current.guest, nudge_ms: ms };
+      S.history.reset(editState());
+      preview(editState());
+      scheduleSave();
+    }
+    toast(S.guestMissing || `The song is now counted at ${now} BPM`, { error: !!S.guestMissing, ms: 4000 });
+  } catch (e) {
+    toast(`Could not save the beat: ${e.message}`, { error: true, ms: 6000 });
+  }
+}
+
+const tempoOut = (bpm) => bpm != null && !canStretch(tempoChange(songTempo(), bpm));
+
+/** The second song's beat. What the clips play from it stays on the same music. */
+async function fixGuestBeat() {
+  const { jobId, song } = S.guest;
+  const { guest } = S.current;
+  try {
+    const fixed = await correctBeat(jobId, song, guest.grid);
+    if (!fixed) return;
+    const clips = recountOver(S.current.clips, songBars(song, guest.grid), songBars(fixed.song, fixed.grid));
+    S.guest = null;
+    S.current.guest = { ...guest, grid: fixed.grid, nudge_ms: 0 };
+    S.current.clips = clips;
+    // Undo can't go back past this: the steps before it count other bars.
+    S.history.reset(editState());
+    await openDecks();
+    recompute();
+    S.current.guest.nudge_ms = (S.guest && measureNudge()) || 0;
+    S.history.reset(editState());
+    preview(editState());
+    renderMixer();
+    applyMix();
+    scheduleSave();
+    toast(S.guestMissing || `The second song is now counted at ${fixed.song.bpm} BPM`, { error: !!S.guestMissing, ms: 4000 });
+  } catch (e) {
+    toast(`Could not save the beat: ${e.message}`, { error: true, ms: 6000 });
+  }
 }
 
 // ─── The second song ─────────────────────────────────────────
@@ -2372,6 +2462,17 @@ function createSecondSongPanel() {
       commit({ guest: { ...guest, grid: cleanGrid({ ...guest.grid, ...patch }) } });
     },
     setNudge: (ms) => commit({ guest: { ...S.current.guest, nudge_ms: Math.max(-500, Math.min(500, Math.round(ms) || 0)) } }),
+    fixBeat: fixGuestBeat,
+    /** Fix a song in the picker whose tempo can't be matched as it is. */
+    async fixPicked(picked) {
+      try {
+        const { song } = await api(`/api/jobs/${picked.job_id}/remixes`);
+        return !!await correctBeat(picked.job_id, song, song.grid, "This tempo is too far from your remix. If it was heard wrong, fix it here.");
+      } catch (e) {
+        toast(`Could not fix that song: ${e.message}`, { error: true });
+        return false;
+      }
+    },
     alignDrums() {
       const ms = measureNudge();
       if (ms == null) { toast("There aren't enough clear drums in both songs to go by. Turn on Click and set it by ear.", { ms: 5000 }); return; }

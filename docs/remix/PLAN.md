@@ -244,7 +244,10 @@ script.
 - Done, for getting on beat: a new remix's bar 1 is where the detector mostly heard bars begin
   (`suggest_grid`), a click plays on either song or the remix, and adding a second song measures
   how far each song's drums sit from its beats and nudges it so they hit together
-  (`static/js/remix/beatAlign.js`, `guest.nudge_ms`).
+  (`static/js/remix/beatAlign.js`, `guest.nudge_ms`). **Fix beat** on either song corrects a wrong
+  count in place: half, double, tapped or typed (then fitted to the drums), slid, or bar 1 moved.
+  It saves the same correction as the studio's grid editor, and clips stay on the same music
+  (`static/js/remix/beatFix.js`, `recount`, `POST /api/jobs/{id}/tempo`).
 - Done: a rekordbox export (`app/pipeline/rekordbox.py`): a WAV in the `rekordbox` folder and
   `stemdeck.xml` beside it, with cues and beat grid. Not yet opened in rekordbox.
 - Not yet: a steady tempo more than 25% from a song's own, matching the two songs' loudness,

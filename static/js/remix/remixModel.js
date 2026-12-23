@@ -781,3 +781,31 @@ export function fmtTime(sec) {
 export function barsLabel(n) {
   return n === 1 ? "1 bar" : `${n} bars`;
 }
+
+// ─── After a song's beats are corrected ──────────────────────
+
+/** Clips made on the bars `from`, on the same music once the bars are `to`. Bars are matched by time. */
+export function recount(clips, from, to) {
+  const n = to.length - 1;
+  const bar = (k) => {
+    const t = from[Math.min(from.length - 1, k)];
+    let best = 0;
+    for (let i = 1; i <= n; i++) if (Math.abs(to[i] - t) < Math.abs(to[best] - t)) best = i;
+    return best;
+  };
+  return clips.map((c) => {
+    const a = Math.min(n - 1, bar(c.from_bar));
+    const b = Math.max(a + 1, bar(c.to_bar));
+    const scale = (b - a) / Math.max(1, c.to_bar - c.from_bar);
+    return { ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * scale, fade_out: c.fade_out * scale };
+  });
+}
+
+/** The same for what clips play from the second song, whose bars went from `from` to `to`. */
+export function recountOver(clips, from, to) {
+  return clips.map((c) => {
+    if (!c.over) return c;
+    const [moved] = recount([{ from_bar: c.over.from_bar, to_bar: c.over.from_bar + 1, fade_in: 0, fade_out: 0 }], from, to);
+    return { ...c, over: { ...c.over, from_bar: moved.from_bar } };
+  });
+}

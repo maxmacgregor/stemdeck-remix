@@ -6,6 +6,7 @@ PUT    /api/jobs/{id}/remixes/{rid}           replace one (the editor autosaves 
 DELETE /api/jobs/{id}/remixes/{rid}
 GET    /api/jobs/{id}/remixes/{rid}/export.{wav,mp3}
 POST   /api/jobs/{id}/remixes/{rid}/rekordbox  the same, into the rekordbox folder on this computer
+POST   /api/jobs/{id}/tempo                   the library's BPM, from the corrected beats
 POST   /api/jobs/{id}/steady                  the song's stems at a steady tempo (app/pipeline/steady.py)
 GET    /api/jobs/{id}/steady/{key}/{stem}.flac
 """
@@ -31,10 +32,11 @@ from app.api.stems import _read_beat_grid
 from app.core import arrangement, loops
 from app.core.config import JOB_ID_RE, JOBS_DIR, STEM_NAMES
 from app.core.registry import get as registry_get
+from app.core.registry import persist as registry_persist
 from app.core.stem_files import stem_url
 from app.pipeline import loop_audio, rekordbox, remix_render, serato_tags, steady
 from app.pipeline.audio_encoders import transpose_export
-from app.pipeline.grid_lock import LockError
+from app.pipeline.grid_lock import LockError, grid_bpm
 
 logger = logging.getLogger("stemdeck.api.remix")
 
@@ -220,6 +222,24 @@ def _prepare(
         )
     except LockError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/{job_id}/tempo")
+def sync_tempo(job_id: str) -> dict:
+    """Make the library's BPM the one the song's beats run at, after they were
+    corrected or put back. The beat editor saves beats only."""
+    job, job_dir = _job_dir(job_id)
+    beats = _beats(job_id)
+    bpm = beats.get("bpm")
+    edited = (job_dir / "stems" / "beats.user.json").is_file()
+    if edited or not isinstance(bpm, (int, float)) or bpm <= 0:
+        try:
+            bpm = grid_bpm(beats.get("beats") or [])
+        except LockError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    job.bpm = round(bpm)
+    registry_persist(JOBS_DIR)
+    return {"bpm": job.bpm}
 
 
 @router.post("/{job_id}/steady")

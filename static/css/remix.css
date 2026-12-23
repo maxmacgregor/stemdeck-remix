@@ -150,6 +150,13 @@ button { font: inherit; color: inherit; }
 .rx-guest .rx-src-wave-wrap { height: 52px; }
 .rx-guest.empty .rx-panel-head { padding-bottom: 8px; }
 .rx-nudge { width: 62px; height: 24px; font-family: var(--font-mono); }
+.rx-beat { width: 560px; max-width: 92vw; }
+.rx-beat canvas { display: block; width: 100%; height: 90px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.rx-beat .rx-row { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+.rx-beat .rx-row > label, .rx-beat .rx-field-label { min-width: 92px; color: var(--muted); }
+.rx-beat .rx-actions { display: flex; gap: 8px; margin-top: 16px; }
+.rx-beat #rxBeatReset { margin-left: auto; }
+.rx-beat-note { min-height: 2.8em; margin: 8px 0; color: var(--fg-2); }
 .rx-rb { width: 560px; max-width: 92vw; line-height: 1.5; }
 .rx-rb code { font-family: var(--font-mono); font-size: 12px; color: var(--accent); overflow-wrap: anywhere; user-select: all; }
 .rx-rb li { margin: 6px 0; }

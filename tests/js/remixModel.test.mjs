@@ -49,6 +49,8 @@ import {
   steadyStarts,
   tempoChange,
   updateClip,
+  recount,
+  recountOver,
 } from "../../static/js/remix/remixModel.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -423,6 +425,22 @@ test("half and double time count as the same tempo", () => {
   assert.equal(tempoChange(null, 120), null);
   assert.equal(canStretch(tempoChange(117, 124)), true);
   assert.equal(canStretch(tempoChange(82, 124)), false);
+});
+
+test("clips stay on the same music when the beats are counted again", () => {
+  const slow = [0, 4, 8, 12, 16];
+  const fast = [0, 2, 4, 6, 8, 10, 12, 14, 16];
+  const clips = [makeClip({ from_bar: 1, to_bar: 3, fade_in: 1 }), makeClip({ from_bar: 3, to_bar: 4 })];
+  const twice = recount(clips, slow, fast);
+  assert.deepEqual(twice.map((c) => [c.from_bar, c.to_bar, c.fade_in]), [[2, 6, 2], [6, 8, 0]]);
+  assert.deepEqual(recount(twice, fast, slow), clips);
+  // A clip shorter than one of the new bars still gets one.
+  const [short] = recount([makeClip({ from_bar: 7, to_bar: 8 })], fast, slow);
+  assert.equal(short.to_bar - short.from_bar, 1);
+
+  const over = { job_id: "ffffffffffff", from_bar: 2, skip: 0, stems: ["vocals"], gain_db: 0 };
+  const [laid, plain] = recountOver([{ ...clips[0], over }, clips[1]], slow, fast);
+  assert.deepEqual([laid.over.from_bar, laid.from_bar, plain], [4, 1, clips[1]]);
 });
 
 console.log(`remixModel: ${passed} passed`);

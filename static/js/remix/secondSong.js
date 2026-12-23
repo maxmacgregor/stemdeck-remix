@@ -29,7 +29,7 @@ const el = {
   tools: $("rxGuestTools"), body: $("rxGuestBody"), sections: $("rxGuestSections"),
   wrap: $("rxGuestWaveWrap"), wave: $("rxGuestWave"), sel: $("rxGuestSel"), selLabel: $("rxGuestSelLabel"),
   playhead: $("rxGuestPlayhead"), key: $("rxGuestKey"), keyDown: $("rxGuestKeyDown"), keyUp: $("rxGuestKeyUp"),
-  nudge: $("rxGuestNudge"), align: $("rxGuestAlign"), downPrev: $("rxGuestDownPrev"), downNext: $("rxGuestDownNext"), downbeat: $("rxGuestDownbeat"),
+  nudge: $("rxGuestNudge"), align: $("rxGuestAlign"), fix: $("rxGuestFix"), downPrev: $("rxGuestDownPrev"), downNext: $("rxGuestDownNext"), downbeat: $("rxGuestDownbeat"),
   append: $("rxGuestAppend"), vocals: $("rxGuestVocals"), instrumental: $("rxGuestInstrumental"),
   change: $("rxGuestChange"), remove: $("rxGuestRemove"),
   picker: $("rxPicker"), search: $("rxPickerSearch"), list: $("rxPickerList"), cancel: $("rxPickerCancel"),
@@ -64,7 +64,7 @@ export function fit(song, host, bpm) {
 }
 
 /**
- * `app`: { state(), host(), bpm(), choose(song), remove(), setSemitones(n), setGrid(patch), setNudge(ms), alignDrums(),
+ * `app`: { state(), host(), bpm(), choose(song), remove(), setSemitones(n), setGrid(patch), setNudge(ms), alignDrums(), fixBeat(), fixPicked(song),
  *          lay(part, fromBar), append(bars), press(event, bars, onClick), audition(from, to), toast(msg, opts), snap(), redraw() }
  * where `bars` is { from, to, label, color }, press() starts a drag into the remix, and state() is null or { song, starts, songStarts, envs, guest, title, missing }.
  */
@@ -99,10 +99,10 @@ export function createSecondSong(app) {
       .map((s) => ({ s, f: fit(s, host, app.bpm()) }))
       .sort((a, b) => a.f.cost - b.f.cost);
     el.list.innerHTML = songs.map(({ s, f }) => `
-      <button type="button" class="rx-pick" data-id="${esc(s.job_id)}"${f.ok ? "" : " disabled"}>
+      <button type="button" class="rx-pick" data-id="${esc(s.job_id)}"${f.ok ? "" : " data-off"}>
         <span class="rx-pick-title">${esc(s.title || "Untitled")}</span>
         <span class="rx-pick-facts">${esc([s.bpm && `${s.bpm} BPM`, keyText(s)].filter(Boolean).join(" · "))}</span>
-        <span class="rx-pick-fit">${esc(f.text)}</span>
+        <span class="rx-pick-fit">${esc(f.text)}${f.ok ? "" : ". Fix its beat…"}</span>
       </button>`).join("")
       || `<p class="rx-muted-text">${find ? "No song matches." : "There are no other songs in your library yet. Import one in the studio first."}</p>`;
   }
@@ -249,6 +249,10 @@ export function createSecondSong(app) {
     const song = library.find((s) => s.job_id === id);
     if (!song) return;
     el.picker.close();
+    if (!fit(song, app.host(), app.bpm()).ok) {
+      app.fixPicked(song).then((done) => { if (done) openPicker(); });
+      return;
+    }
     sel = null;
     app.choose(song);
   });
@@ -263,6 +267,7 @@ export function createSecondSong(app) {
     const { beats_per_bar: bpb, downbeat } = app.state().guest.grid;
     app.setGrid({ downbeat: (downbeat + d + bpb) % bpb });
   };
+  el.fix.addEventListener("click", () => app.fixBeat());
   el.align.addEventListener("click", () => app.alignDrums());
   el.nudge.addEventListener("change", () => app.setNudge(Number(el.nudge.value)));
   el.nudge.addEventListener("keydown", (e) => { if (e.key === "Enter") el.nudge.blur(); });

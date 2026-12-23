@@ -274,6 +274,19 @@ def test_the_nudge_moves_the_second_song_later():
     assert remix_render.over_start(over, [0.0, 2.0, 4.0], 120.0, 30) == pytest.approx(2.97)
 
 
+def test_the_library_tempo_follows_corrected_beats(client, jobs_dir):
+    job = _song(jobs_dir)
+    was = client.post(f"/api/jobs/{SONG}/tempo").json()["bpm"]
+    beats = [round(i * 60 / 87, 6) for i in range(10)]
+    body = {"beats": beats, "bars": [{"beat": 1, "beats_per_bar": 4}]}
+    assert client.patch(f"/api/jobs/{SONG}/beats", json=body).status_code == 200
+    assert client.post(f"/api/jobs/{SONG}/tempo").json() == {"bpm": 87} == {"bpm": job.bpm}
+    song = client.get(f"/api/jobs/{SONG}/remixes").json()["song"]
+    assert (song["bpm"], song["grid"]["downbeat"]) == (87, 1)
+    client.delete(f"/api/jobs/{SONG}/beats")
+    assert client.post(f"/api/jobs/{SONG}/tempo").json()["bpm"] == was
+
+
 def test_a_rekordbox_export_describes_the_file_it_writes(client, jobs_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(rekordbox, "FOLDER", tmp_path / "re kord")
     _song(jobs_dir)

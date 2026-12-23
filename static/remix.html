@@ -74,6 +74,7 @@
           <span class="rx-downbeat" id="rxDownbeat">1</span>
           <button class="rx-icon-btn rx-sm" id="rxDownNext" type="button" title="Move the bar lines a beat later" aria-label="Downbeat later">›</button>
           <span class="rx-bpm" id="rxBpm"></span>
+          <button class="rx-btn rx-sm-text" id="rxFix" type="button" title="Wrong BPM, or the click off the beat? Put this song's beat right">Fix beat…</button>
         </div>
         <div class="rx-grid" title="Play and export the whole remix at one exact tempo. The song's own tempo wanders a little; a DJ's grid doesn't.">
           <label for="rxSteady">Steady tempo</label>
@@ -128,6 +129,7 @@
             <label for="rxGuestNudge" title="Slide this song against the beat, in thousandths of a second. Up plays it later.">Nudge</label>
             <input id="rxGuestNudge" class="rx-input rx-nudge" type="number" min="-500" max="500" step="5" value="0" title="Slide this song against the beat. Up plays it later." />
             <span>ms</span>
+            <button class="rx-btn rx-sm-text" id="rxGuestFix" type="button" title="Wrong BPM, or the click off the beat? Put the second song's beat right">Fix beat…</button>
             <button class="rx-btn rx-sm-text" id="rxGuestAlign" type="button" title="Set the nudge so both songs' drums hit together">Line up</button>
             <span class="rx-divider"></span>
             <button class="rx-btn rx-sm-text" id="rxGuestAppend" type="button" title="Add the picked bars to the end of the remix. You can also drag them in." disabled>Add to end</button>
@@ -213,6 +215,42 @@
         <input id="rxPickerSearch" class="rx-input" type="search" placeholder="Search your library" aria-label="Search your library" />
         <div class="rx-picker-list" id="rxPickerList"></div>
         <button class="rx-btn" id="rxPickerCancel" type="button">Cancel</button>
+      </dialog>
+
+      <dialog class="rx-help rx-beat" id="rxBeat" aria-labelledby="rxBeatHead">
+        <h3 id="rxBeatHead">Fix the beat · <span id="rxBeatTitle"></span></h3>
+        <canvas id="rxBeatWave" title="The drums' hits, and the beats over them. Click to move there."></canvas>
+        <p class="rx-beat-note" id="rxBeatNote" role="status"></p>
+        <div class="rx-row">
+          <button class="rx-btn rx-primary" id="rxBeatPlay" type="button">Play</button>
+          <button class="rx-btn" type="button" data-seek="0">Start</button>
+          <button class="rx-btn" type="button" data-seek="0.5">Middle</button>
+          <button class="rx-btn" type="button" data-seek="0.85">End</button>
+        </div>
+        <div class="rx-row">
+          <label for="rxBeatBpm">BPM</label>
+          <input id="rxBeatBpm" class="rx-input rx-steady-bpm" type="number" min="40" max="300" step="0.1" />
+          <button class="rx-btn" id="rxBeatHalf" type="button" title="The click is twice too fast">÷2</button>
+          <button class="rx-btn" id="rxBeatTwice" type="button" title="The click is twice too slow">×2</button>
+          <button class="rx-btn" id="rxBeatTap" type="button" title="Tap along to the song (T)">Tap</button>
+        </div>
+        <div class="rx-row">
+          <span class="rx-field-label">Click is</span>
+          <button class="rx-btn" type="button" data-slide="half">On the off-beat</button>
+          <button class="rx-btn" type="button" data-slide="10" title="Move the click 10 ms later">Early</button>
+          <button class="rx-btn" type="button" data-slide="-10" title="Move the click 10 ms earlier">Late</button>
+        </div>
+        <div class="rx-row">
+          <span class="rx-field-label">Bar 1 on beat</span>
+          <button class="rx-icon-btn rx-sm" id="rxBeatDownPrev" type="button" aria-label="A beat earlier">‹</button>
+          <span class="rx-downbeat" id="rxBeatDown">1</span>
+          <button class="rx-icon-btn rx-sm" id="rxBeatDownNext" type="button" aria-label="A beat later">›</button>
+        </div>
+        <div class="rx-actions">
+          <button class="rx-btn rx-primary" id="rxBeatSave" type="button">Save</button>
+          <button class="rx-btn" id="rxBeatCancel" type="button">Cancel</button>
+          <button class="rx-btn" id="rxBeatReset" type="button" title="Go back to the beat as it was detected">Back to detected</button>
+        </div>
       </dialog>
 
       <dialog class="rx-help rx-rb" id="rxRb" aria-labelledby="rxRbHead">
