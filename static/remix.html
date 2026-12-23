@@ -38,6 +38,9 @@
           <div class="rx-menu hidden" id="rxExportMenu" role="menu">
             <button type="button" role="menuitem" data-ext="wav">WAV <span>lossless</span></button>
             <button type="button" role="menuitem" data-ext="mp3">MP3 <span>320 kbps</span></button>
+            <button type="button" role="menuitem" data-ext="zip">Stems <span>a WAV of each, zipped</span></button>
+            <button type="button" role="menuitem" id="rxRekordbox">rekordbox <span>with cues and grid</span></button>
+            <button type="button" role="menuitem" id="rxToLibrary">New song <span>in your library</span></button>
           </div>
         </div>
       </header>
@@ -56,6 +59,7 @@
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>
           Loop
         </button>
+        <button class="rx-btn rx-toggle" id="rxClick" type="button" title="Click on every beat, higher on the first of each bar, to check the song is on the grid (C)" aria-pressed="false">Click</button>
         <span class="rx-divider"></span>
         <button class="rx-icon-btn" id="rxUndo" type="button" title="Undo (Ctrl+Z)" aria-label="Undo">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
@@ -72,6 +76,12 @@
           <span class="rx-downbeat" id="rxDownbeat">1</span>
           <button class="rx-icon-btn rx-sm" id="rxDownNext" type="button" title="Move the bar lines a beat later" aria-label="Downbeat later">›</button>
           <span class="rx-bpm" id="rxBpm"></span>
+          <button class="rx-btn rx-sm-text" id="rxFix" type="button" title="Wrong BPM, or the click off the beat? Put this song's beat right">Fix beat…</button>
+        </div>
+        <div class="rx-grid" title="Play and export the whole remix at one exact tempo. The song's own tempo wanders a little; a DJ's grid doesn't.">
+          <label for="rxSteady">Steady tempo</label>
+          <input id="rxSteady" type="checkbox" />
+          <input id="rxSteadyBpm" class="rx-input rx-steady-bpm hidden" type="number" min="40" max="300" step="0.1" aria-label="Steady tempo in BPM" />
         </div>
         <div class="rx-grid" title="What the ruler, clip edges and picked bars snap to, counted from the start of each clip or section">
           <label for="rxSnap">Snap</label>
@@ -103,6 +113,71 @@
         </div>
       </section>
 
+      <!-- A second song, to take vocals or an instrumental from -->
+      <section class="rx-panel rx-guest empty" id="rxGuest">
+        <div class="rx-panel-head">
+          <h2>Second song</h2>
+          <span class="rx-guest-title" id="rxGuestTitle"></span>
+          <span class="rx-hint" id="rxGuestHint"></span>
+          <div class="rx-guest-tools hidden" id="rxGuestTools">
+            <span class="rx-grid-label">Key</span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestKeyDown" type="button" title="Down a semitone" aria-label="Second song's key down a semitone">−</button>
+            <span class="rx-guest-key" id="rxGuestKey"></span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestKeyUp" type="button" title="Up a semitone" aria-label="Second song's key up a semitone">+</button>
+            <span class="rx-grid-label">Downbeat</span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestDownPrev" type="button" title="Move its bar lines a beat earlier" aria-label="Second song's downbeat earlier">‹</button>
+            <span class="rx-downbeat" id="rxGuestDownbeat">1</span>
+            <button class="rx-icon-btn rx-sm" id="rxGuestDownNext" type="button" title="Move its bar lines a beat later" aria-label="Second song's downbeat later">›</button>
+            <label for="rxGuestNudge" title="Slide this song against the beat, in thousandths of a second. Up plays it later.">Nudge</label>
+            <input id="rxGuestNudge" class="rx-input rx-nudge" type="number" min="-500" max="500" step="5" value="0" title="Slide this song against the beat. Up plays it later." />
+            <span>ms</span>
+            <button class="rx-btn rx-sm-text" id="rxGuestFix" type="button" title="Wrong BPM, or the click off the beat? Put the second song's beat right">Fix beat…</button>
+            <button class="rx-btn rx-sm-text" id="rxGuestAlign" type="button" title="Set the nudge so both songs' drums hit together">Line up</button>
+            <span class="rx-divider"></span>
+            <button class="rx-btn rx-sm-text" id="rxGuestAppend" type="button" title="Add the picked bars to the end of the remix. You can also drag them in." disabled>Add to end</button>
+            <button class="rx-btn rx-sm-text rx-primary" id="rxGuestVocals" type="button" title="Swap the vocals in the selected clips, or the whole remix when none are selected"></button>
+            <button class="rx-btn rx-sm-text rx-primary" id="rxGuestInstrumental" type="button" title="Swap everything but the vocals in the selected clips, or the whole remix when none are selected"></button>
+          </div>
+          <span class="rx-spacer"></span>
+          <button class="rx-btn rx-sm-text" id="rxGuestAdd" type="button">Add a second song…</button>
+          <button class="rx-btn rx-sm-text hidden" id="rxGuestChange" type="button">Change…</button>
+          <button class="rx-btn rx-sm-text hidden" id="rxGuestRemove" type="button">Remove</button>
+        </div>
+        <div class="rx-source hidden" id="rxGuestBody">
+          <div class="rx-src-sections" id="rxGuestSections"></div>
+          <div class="rx-src-wave-wrap" id="rxGuestWaveWrap">
+            <canvas id="rxGuestWave"></canvas>
+            <div class="rx-src-sel hidden" id="rxGuestSel"><span id="rxGuestSelLabel"></span></div>
+            <div class="rx-src-playhead hidden" id="rxGuestPlayhead"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Sound loops brought in by the user -->
+      <section class="rx-panel rx-loops" id="rxLoops">
+        <div class="rx-panel-head">
+          <h2>Loops &amp; sounds</h2>
+          <div class="rx-loop-chips" id="rxLoopChips"></div>
+          <span class="rx-hint" id="rxLoopHint">Add a drum break, a synth loop or a one-shot such as a horn. Loops are matched to the remix's tempo and key.</span>
+          <div class="rx-guest-tools hidden" id="rxLoopTools">
+            <label for="rxLoopBeats" title="How long the loop is, counted in beats. Change it if it plays at the wrong speed.">Length</label>
+            <select id="rxLoopBeats" class="rx-select rx-select-sm"></select>
+            <label for="rxLoopKey" title="The key the sound is in. It is moved to fit the song's. Leave drums at No key.">Key</label>
+            <select id="rxLoopKey" class="rx-select rx-select-sm"></select>
+            <button class="rx-icon-btn rx-sm" id="rxLoopKeyDown" type="button" title="Down a semitone in this remix" aria-label="Sound down a semitone">−</button>
+            <span class="rx-loop-shift" id="rxLoopShift" title="How far it is moved in key in this remix"></span>
+            <button class="rx-icon-btn rx-sm" id="rxLoopKeyUp" type="button" title="Up a semitone in this remix" aria-label="Sound up a semitone">+</button>
+            <span class="rx-divider"></span>
+            <button class="rx-btn rx-sm-text rx-primary" id="rxLoopLay" type="button" title="Repeat it under the selected clips">Put under clips</button>
+            <button class="rx-btn rx-sm-text" id="rxLoopOwn" type="button" title="Add 8 bars of only this loop after the selected clip, or at the end">On its own</button>
+            <button class="rx-btn rx-sm-text rx-danger" id="rxLoopDelete" type="button">Delete</button>
+          </div>
+          <span class="rx-spacer"></span>
+          <input id="rxLoopFile" type="file" accept="audio/*" multiple hidden />
+          <button class="rx-btn rx-sm-text" id="rxLoopAdd" type="button">Add sounds…</button>
+        </div>
+      </section>
+
       <!-- The arrangement: the remix itself -->
       <section class="rx-panel rx-arr-panel">
         <div class="rx-panel-head">
@@ -116,7 +191,7 @@
             <div class="rx-ruler" id="rxRuler"></div>
             <div class="rx-loop-band hidden" id="rxLoopBand"></div>
             <div class="rx-lane" id="rxLane"></div>
-            <div class="rx-range hidden" id="rxRange"><span id="rxRangeLabel"></span></div>
+            <div class="rx-bar-range hidden" id="rxRange"><span id="rxRangeLabel"></span></div>
             <div class="rx-caret hidden" id="rxCaret"></div>
             <div class="rx-playhead" id="rxPlayhead"></div>
           </div>
@@ -143,6 +218,62 @@
       <div class="rx-ctx hidden" id="rxCtx" role="menu"></div>
       <div class="rx-ghost hidden" id="rxGhost"></div>
 
+      <dialog class="rx-help rx-picker" id="rxPicker" aria-labelledby="rxPickerHead">
+        <h3 id="rxPickerHead">Add a second song</h3>
+        <input id="rxPickerSearch" class="rx-input" type="search" placeholder="Search your library" aria-label="Search your library" />
+        <div class="rx-picker-list" id="rxPickerList"></div>
+        <button class="rx-btn" id="rxPickerCancel" type="button">Cancel</button>
+      </dialog>
+
+      <dialog class="rx-help rx-beat" id="rxBeat" aria-labelledby="rxBeatHead">
+        <h3 id="rxBeatHead">Fix the beat · <span id="rxBeatTitle"></span></h3>
+        <canvas id="rxBeatWave" title="The drums' hits, and the beats over them. Click to move there."></canvas>
+        <p class="rx-beat-note" id="rxBeatNote" role="status"></p>
+        <div class="rx-row">
+          <button class="rx-btn rx-primary" id="rxBeatPlay" type="button">Play</button>
+          <button class="rx-btn" type="button" data-seek="0">Start</button>
+          <button class="rx-btn" type="button" data-seek="0.5">Middle</button>
+          <button class="rx-btn" type="button" data-seek="0.85">End</button>
+        </div>
+        <div class="rx-row">
+          <label for="rxBeatBpm">BPM</label>
+          <input id="rxBeatBpm" class="rx-input rx-steady-bpm" type="number" min="40" max="300" step="0.1" />
+          <button class="rx-btn" id="rxBeatHalf" type="button" title="The click is twice too fast">÷2</button>
+          <button class="rx-btn" id="rxBeatTwice" type="button" title="The click is twice too slow">×2</button>
+          <button class="rx-btn" id="rxBeatTap" type="button" title="Tap along to the song (T)">Tap</button>
+        </div>
+        <div class="rx-row">
+          <span class="rx-field-label">Click is</span>
+          <button class="rx-btn" type="button" data-slide="half">On the off-beat</button>
+          <button class="rx-btn" type="button" data-slide="10" title="Move the click 10 ms later">Early</button>
+          <button class="rx-btn" type="button" data-slide="-10" title="Move the click 10 ms earlier">Late</button>
+        </div>
+        <div class="rx-row">
+          <span class="rx-field-label">Bar 1 on beat</span>
+          <button class="rx-icon-btn rx-sm" id="rxBeatDownPrev" type="button" aria-label="A beat earlier">‹</button>
+          <span class="rx-downbeat" id="rxBeatDown">1</span>
+          <button class="rx-icon-btn rx-sm" id="rxBeatDownNext" type="button" aria-label="A beat later">›</button>
+        </div>
+        <div class="rx-actions">
+          <button class="rx-btn rx-primary" id="rxBeatSave" type="button">Save</button>
+          <button class="rx-btn" id="rxBeatCancel" type="button">Cancel</button>
+          <button class="rx-btn" id="rxBeatReset" type="button" title="Go back to the beat as it was detected">Back to detected</button>
+        </div>
+      </dialog>
+
+      <dialog class="rx-help rx-rb" id="rxRb" aria-labelledby="rxRbHead">
+        <h3 id="rxRbHead">Ready for rekordbox</h3>
+        <p>The remix was saved on the computer running StemDeck, with a cue at each part and, at a steady tempo, its beat grid:</p>
+        <p><code id="rxRbFile"></code></p>
+        <p>The first time, in rekordbox:</p>
+        <ol>
+          <li>Under <b>Preferences → View → Layout</b>, turn on <b>rekordbox xml</b>.</li>
+          <li>Under <b>Preferences → Advanced → Database</b>, set <b>Imported Library</b> in the rekordbox xml section to:<br /><code id="rxRbLibrary"></code></li>
+        </ol>
+        <p>Then open <b>rekordbox xml</b> in the tree on the left, find <b>StemDeck remixes</b>, right-click the song and import it.</p>
+        <form method="dialog"><button class="rx-btn">Close</button></form>
+      </dialog>
+
       <dialog class="rx-help" id="rxHelp">
         <h3>Keyboard shortcuts</h3>
         <dl>
@@ -165,6 +296,7 @@
           <dt>← / →</dt><dd>Select the previous / next clip</dd>
           <dt>Ctrl+A</dt><dd>Select every clip</dd>
           <dt>L</dt><dd>Loop the selection</dd>
+          <dt>C</dt><dd>Click on the beat, on or off</dd>
           <dt>Ctrl+Z / Ctrl+Shift+Z</dt><dd>Undo / redo</dd>
           <dt>+ / − / 0</dt><dd>Zoom in / out / fit</dd>
           <dt>Double-click a clip</dt><dd>Rename it</dd>

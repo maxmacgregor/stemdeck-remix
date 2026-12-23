@@ -1,6 +1,6 @@
 # Remix plan
 
-<sub>Fork notes. Not part of upstream StemDeck. Last updated 2026-12-02.</sub>
+<sub>Fork notes. Not part of upstream StemDeck. Last updated 2026-12-22.</sub>
 
 The working plan for turning this StemDeck fork into a remix tool. Read
 [TOUR.md](TOUR.md) for where things live in the code. Update this file when a decision
@@ -58,6 +58,21 @@ nothing goes back to upstream StemDeck.
    same joins: a 12 ms crossfade centred on each join, equal power where the music jumps
    and linear where the next clip carries straight on in the source, so splitting a clip
    and playing it in order is bit-exact. A remix is exactly as long as its clips added up.
+   A clip's `blend` makes the join into it longer by the same rules: each clip plays on past
+   the join, or starts before it, by half the blend. The length does not change. A blend takes
+   at most half of either clip, and a fade at the same join wins over it
+   (`remix_render._join_width`, `remixModel.blendWidth`).
+
+9. **Two songs play at one steady tempo.** A real recording's beats wander, so two of them
+   never stay together on their own. A remix with a second song plays both from copies of
+   their stems conformed to one exact BPM (`app/pipeline/steady.py`, built on the export's
+   `grid_lock.py`), and the second song's are also moved to fit the first one's key. The
+   copies are kept in `jobs/<id>/steady/`, the last three per song. Clips keep the same bar
+   numbers with or without a steady tempo.
+10. **The second song hangs off the clips.** A clip's `over` says which of the second song's
+    stems play over it and from where (a bar, plus beats past it), so it moves, copies and
+    splits with the clip. One second song per remix; each `over` names its song, so more could
+    come later without changing the data.
 
 ## Test song: Amaarae, "sweeeet"
 
@@ -143,10 +158,20 @@ One entry of `jobs/<id>/remixes.json` (`{"remixes": [...]}`), checked by
       "mute": ["vocals"],
       "gain_db": 0,
       "fade_in": 0,
-      "fade_out": 2
+      "fade_out": 2,
+      "levels": { "drums": -6 },
+      "blend": 0,
+      "over": { "job_id": "b1b2c3d4e5f6", "from_bar": 8, "skip": 0, "stems": ["vocals"], "gain_db": 0 }
     }
   ],
   "mix": { "vocals": { "gain_db": -3, "mute": false } },
+  "bpm": 124,
+  "guest": {
+    "job_id": "b1b2c3d4e5f6",
+    "grid": { "beats_per_bar": 4, "downbeat": 0 },
+    "semitones": 3,
+    "mix": {}
+  },
   "created_at": 0,
   "updated_at": 0
 }
@@ -154,8 +179,11 @@ One entry of `jobs/<id>/remixes.json` (`{"remixes": [...]}`), checked by
 
 - `from_bar` (inclusive) and `to_bar` (exclusive) index the original song's bar grid.
 - `mute` lists the stems silenced in that clip; `gain_db` is the clip's level; `fade_in`
-  and `fade_out` are in bars.
+  and `fade_out` are in bars. `levels` turns single stems up or down in dB, and `blend` is how
+  many bars the clip before takes to become this one.
 - `mix` is the remix's base level and mute for each stem, under every clip.
+- `bpm` is the steady tempo, or null to follow the song. `guest` is the second song, and needs
+  a `bpm`. `over` is what a clip plays from it, or null.
 - `grid` is the bar count the clips were made against, so a change to it is deliberate.
 
 API, under `/api/jobs/{job_id}/remixes`: `GET` (the song's facts plus its remixes), `POST`,
@@ -202,19 +230,69 @@ script.
 - Gapless playback: a lookahead scheduler with one `AudioBufferSourceNode` per stem per
   stretch of clips, swapped live when the arrangement changes.
 
-### 4. Per-clip mix: partly done
+### 4. Per-clip mix: done
 
 - Done: per-clip stem mutes, clip level, fades in and out, and a base mix per remix.
-- Not yet: a level per stem per clip (only mutes today), and longer crossfades between
-  clips.
+- Done: a level for each stem in a clip (`clip.levels`, and `over.levels` for the second song),
+  and a blend from one clip into the next, up to 16 bars in the menu (`clip.blend`). The bass
+  stems change over on the join instead of blending, so two basslines never play together
+  (`clip.bass_swap`, on unless turned off).
 
-### 5. Later ideas
+### 5. A second song: first pass done
+
+- Done: pick another song from the library (sorted by how well its tempo and key fit), lay its
+  vocals or instrumental over the selected clips or the whole remix, change its key, downbeat,
+  stems and levels. MP3 exports carry the title, artist, tempo and key.
+- Done: MP3 exports have hot cues at the start of each part (up to 8) and, at a steady tempo,
+  a beat grid, in Serato's tags (`app/pipeline/serato_tags.py`), which Mixxx reads too. Not
+  yet opened in either.
+- Not checked yet: real separated songs. It has only been tried on synthetic ones.
+- Done: the second song's sections (8-bar phrases when it has none) dragged into the arrangement
+  as clips of their own. Such a clip still names bars of the first song, to set its length, with
+  every stem muted.
+- Done, for getting on beat: a new remix's bar 1 is where the detector mostly heard bars begin
+  (`suggest_grid`), a click plays on either song or the remix, and adding a second song measures
+  how far each song's drums sit from its beats and nudges it so they hit together
+  (`static/js/remix/beatAlign.js`, `guest.nudge_ms`). **Fix beat** on either song corrects a wrong
+  count in place: half, double, tapped or typed (then fitted to the drums), slid, or bar 1 moved.
+  It saves the same correction as the studio's grid editor, and clips stay on the same music
+  (`static/js/remix/beatFix.js`, `recount`, `POST /api/jobs/{id}/tempo`).
+  That covers every remix of the corrected song, and every remix of the song on screen that has it
+  as its second song. Remixes of other songs that use it as their second song are not updated.
+- Done: the second song is turned up or down as a whole to be as loud as the first, by LUFS
+  (`guest.gain_db`, `loudnessMatch`), when it is added or on **Match loudness** in the mixer.
+- Done: a rekordbox export (`app/pipeline/rekordbox.py`): a WAV in the `rekordbox` folder and
+  `stemdeck.xml` beside it, with cues and beat grid. Not yet opened in rekordbox.
+- Not yet: a steady tempo more than 25% from a song's own and
+  cue points for Traktor.
+
+### 6. Sound loops: first pass done
+
+- Done: bring in loops of your own (`app/core/loops.py`), matched to the remix's tempo and
+  repeated under the clips that name them (`clip.loops`), with a level each (`loop_mix`). They
+  belong to the library, not to a song. Their length comes from a tempo in the file name, or the
+  power of two nearest the remix's tempo, and can be changed.
+- Done: a loop is moved to the song's key. Its own comes from the file name or, for one with held
+  notes, is detected (`loop_audio.detect_key`); drums are left alone. The move belongs to the remix
+  (`loop_mix[id].semitones`) and can be changed.
+- Done: one-shots, sounds of 0 beats that play once from a beat of a clip (`clip.shots`, `at` in
+  beats) and ring on past its end. They move, split and trim with the clip.
+- Not yet: levelling a loop to the song by itself, and lining a riser up by its end.
+
+### 7. Getting a remix out: done
+
+- WAV, MP3 and rekordbox (above), and a zip of stems that line up and add up to the remix
+  (`app/pipeline/remix_stems.py`).
+- **New song** saves the remix in the library as a song of its own, with stems, beat grid and
+  sections, so it can be remixed or used as a second song. Loops and one-shots go in its Other stem.
+
+### 8. Later ideas
 
 - Export a remix as a REAPER project with the clips already cut and placed (StemDeck can
   already export stems as a REAPER project).
 - Transitions such as filter sweeps.
 - Suggested 8- and 16-bar phrases.
-- Tempo or key change across a whole remix.
+- Key change across a whole remix (a steady tempo is done).
 - Presets such as "DJ extended edit".
 
 ## Open questions

@@ -158,6 +158,7 @@ const HELP = [
   ["#lyricsPanel .lyrics-link[aria-expanded]", "help.lyricsVersions"],
   ["#lyricsPanel .lyrics-link", "help.lyricsLookUp"],
   // The sections bar (sections.js): the lock and the cross sit inside a block.
+  ["#sectionsRemixBtn", "help.remix"],
   ["#sectionsAddBtn", "help.addSection"],
   ["#sectionsClearBtn", "help.clearSections"],
   ["#sectionsHideBtn", "help.sectionsHide"],

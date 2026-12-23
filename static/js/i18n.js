@@ -993,6 +993,7 @@ const en = {
   "help.newFolder": "Makes a folder, so you can sort your songs.",
   "help.trashedSong": "A deleted song. Hold it for a second to bring it back.",
   "help.song": "Click a song to open it in the studio.",
+  "help.remix": "Opens this song on the Arrange screen, where you reorder its sections, mix in a second song and export the result.",
   "help.addSection": "Adds a section, like a verse or a chorus, to the sections bar. It is greyed out when there is no free space for one.",
   "help.volume": "Drag to make {name} louder or quieter.",
   "help.laneKeyUp": "Moves only {name} up one semitone, the smallest step in music.",

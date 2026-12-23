@@ -47,6 +47,8 @@ htmlcov/
 data/
 jobs/
 cache/
+/loops/
+/rekordbox/
 models/
 settings.json
 .run/

@@ -9,9 +9,9 @@ import pytest
 
 from app.core import arrangement
 
-CASES = json.loads((Path(__file__).parent / "fixtures" / "remix_grid_cases.json").read_text())[
-    "cases"
-]
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "remix_grid_cases.json").read_text())
+CASES = FIXTURE["cases"]
+STEADY_CASES = FIXTURE["steady_cases"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -36,8 +36,14 @@ def test_a_clip_is_cleaned_to_its_known_fields():
         "to_bar": 4,
         "mute": ["vocals", "drums"],
         "gain_db": arrangement.MAX_GAIN_DB,
+        "levels": {},
         "fade_in": 0.0,
         "fade_out": 0.0,
+        "blend": 0.0,
+        "bass_swap": True,
+        "over": None,
+        "loops": [],
+        "shots": [],
     }
 
 
@@ -56,6 +62,15 @@ def test_a_clip_is_cleaned_to_its_known_fields():
 )
 def test_a_clip_that_is_not_one_is_dropped(bad):
     assert arrangement.clean_clip(bad) is None
+
+
+def test_stem_levels_and_blends_are_kept_in_range():
+    clip = arrangement.clean_clip(
+        _clip(levels={"drums": -6, "bass": 0, "kazoo": 3, "vocals": "loud"}, blend=999)
+    )
+    assert clip["levels"] == {"drums": -6.0}
+    assert clip["blend"] == arrangement.MAX_BLEND_BARS
+    assert arrangement.clean_clip(_clip(levels=[1], blend=-2))["levels"] == {}
 
 
 def test_fades_never_overlap_or_outrun_the_clip():
@@ -112,3 +127,78 @@ def test_the_remix_limit_holds(tmp_path, monkeypatch):
     arrangement.create_remix(tmp_path, {})
     with pytest.raises(arrangement.RemixLimitError):
         arrangement.create_remix(tmp_path, {})
+
+
+def test_cues_skip_the_silence_before_the_first_beat_and_keep_the_longest():
+    starts = [0.0, 3.0, 5.0, 7.0, 9.0]
+    clips = [
+        _clip("a", label="Intro", from_bar=0, to_bar=1),
+        _clip("b", label="Fill", from_bar=2, to_bar=3),
+        _clip("c", label="Chorus", from_bar=1, to_bar=4),
+    ]
+    got = arrangement.cue_points(clips, starts, 1.0, limit=2)
+    assert [(at, clip["label"]) for at, clip in got] == [(1.0, "Intro"), (5.0, "Chorus")]
+
+
+def test_bars_start_where_the_detector_mostly_heard_them():
+    beats = [0.5 * i for i in range(64)]
+
+    def grid(*marks):
+        bars = [{"beat": at, "beats_per_bar": n} for at, n in marks]
+        got = arrangement.suggest_grid(beats, bars, 32.0)
+        return got["beats_per_bar"], got["downbeat"]
+
+    assert grid((1, 4)) == (4, 1)  # one beat of pickup
+    assert grid((2, 3)) == (3, 2)
+    assert grid((3, 4), (43, 3), (55, 4)) == (4, 3)  # a wobble is outvoted
+    assert grid((0, 4), (20, 3), (32, 4), (45, 4)) == (4, 0)  # no clear answer
+    assert grid() == (4, 0)
+
+
+def test_a_section_of_the_second_song_is_a_part_of_its_own():
+    starts = [0.0, 2.0, 4.0, 6.0, 8.0]
+    over = {"job_id": "a" * 12, "from_bar": 5, "skip": 0.0, "stems": ["vocals", "drums"]}
+    second = {"label": "Chorus", "mute": list(arrangement.STEM_NAMES), "over": over}
+    clips = [
+        _clip("a", label="Chorus", from_bar=0, to_bar=1),
+        _clip("b", **second, from_bar=1, to_bar=2),  # another song's chorus
+        _clip("c", **{**second, "over": {**over, "skip": 4.0}}, from_bar=3, to_bar=4),  # runs on
+        _clip("d", **second, from_bar=2, to_bar=3),  # the same section again
+    ]
+    clips = [arrangement.clean_clip(c) for c in clips]
+    got = arrangement.cue_points(clips, starts, 0.0, limit=8, bpm=120.0)
+    assert [at for at, _ in got] == [0.0, 2.0, 6.0]
+
+
+# ─── A steady tempo and a second song ─────────────────────────
+
+
+@pytest.mark.parametrize("case", STEADY_CASES, ids=lambda c: c["name"])
+def test_steady_starts_match_the_fixture(case):
+    assert arrangement.steady_starts(case["steady"], case["grid"]) == pytest.approx(
+        case["expected"], abs=1e-9
+    )
+
+
+GUEST = {"job_id": "b1b2c3d4e5f6", "grid": {"beats_per_bar": 4, "downbeat": 1}, "semitones": 9}
+
+
+def test_a_second_song_needs_a_steady_tempo():
+    raw = {"id": "r1", "guest": GUEST}
+    assert arrangement.clean_remix(raw)["guest"] is None
+    kept = arrangement.clean_remix({**raw, "bpm": 124})
+    assert kept["bpm"] == 124 and kept["guest"]["job_id"] == GUEST["job_id"]
+    assert kept["guest"]["semitones"] == 6  # as far as a key moves
+
+
+@pytest.mark.parametrize("bpm", [0, 39, 301, "120", None, True, float("nan")])
+def test_a_tempo_that_makes_no_sense_is_dropped(bpm):
+    assert arrangement.clean_bpm(bpm) is None
+
+
+def test_over_keeps_only_what_plays():
+    over = {"job_id": GUEST["job_id"], "from_bar": 4, "stems": ["vocals", "kazoo"]}
+    kept = {**over, "stems": ["vocals"], "skip": 0, "gain_db": 0, "levels": {}}
+    assert arrangement.clean_over(over) == kept
+    assert arrangement.clean_over({**over, "stems": []}) is None
+    assert arrangement.clean_over({**over, "job_id": "../../etc"}) is None

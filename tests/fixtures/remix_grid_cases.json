@@ -73,5 +73,31 @@
       "bpm": 120,
       "expected": [0, 3.75, 5.75, 7.75, 9.75, 10]
     }
+  ],
+  "steady_cases": [
+    {
+      "name": "steady: the downbeat is the first beat",
+      "steady": {"period": 0.5, "first": 0, "beats": 12, "duration": 6.0},
+      "grid": {"beats_per_bar": 4, "downbeat": 0},
+      "expected": [0, 2, 4, 6]
+    },
+    {
+      "name": "steady: a pickup makes bar 1 start before the file, the end fills its bar",
+      "steady": {"period": 0.5, "first": 1, "beats": 12, "duration": 6.7},
+      "grid": {"beats_per_bar": 4, "downbeat": 2},
+      "expected": [-0.5, 3.5, 5.5, 7.5]
+    },
+    {
+      "name": "steady: a long tail after the last beat is whole bars",
+      "steady": {"period": 0.5, "first": 0, "beats": 5, "duration": 9.0},
+      "grid": {"beats_per_bar": 4, "downbeat": 0},
+      "expected": [0, 2, 10]
+    },
+    {
+      "name": "steady: three beats to the bar",
+      "steady": {"period": 0.25, "first": 2, "beats": 9, "duration": 2.75},
+      "grid": {"beats_per_bar": 3, "downbeat": 1},
+      "expected": [0, 1.5, 2.25, 3.0]
+    }
   ]
 }

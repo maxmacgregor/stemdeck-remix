@@ -187,6 +187,11 @@
       "specs": ["grid-lock", "grid-value-box", "export-menu", "help-mode"]
     },
     {
+      "why": "The Arrange screen: a second song, its tempo and key match, and the remix export",
+      "paths": ["app/api/remix.py", "app/core/arrangement.py", "app/pipeline/remix_render.py", "app/pipeline/remix_stems.py", "app/pipeline/steady.py", "app/pipeline/grid_lock.py", "app/api/loops.py", "app/core/loops.py", "app/pipeline/loop_audio.py", "app/pipeline/rekordbox.py", "static/remix.html", "static/css/remix.css", "static/js/remix/**"],
+      "specs": ["remix-second-song"]
+    },
+    {
       "why": "Beat grid, metronome and count-in",
       "paths": ["static/js/beatgrid.js", "static/js/beatgridUi.js", "static/js/metronome.js", "static/js/clickSounds.js", "app/pipeline/click_render.py", "app/pipeline/click_sounds.py"],
       "specs": ["click-track", "click-sound", "count-in-replay", "lane-alignment", "footer-fit", "zoom", "live-wave"]
