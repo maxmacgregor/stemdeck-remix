@@ -10,7 +10,8 @@
 // is a crossfade XFADE_SEC long, centred on the join. Where the music jumps to
 // another place it is equal power; where it carries straight on in the original
 // (only the mutes or level change) it is linear, which on the same audio adds
-// back to exactly the original.
+// back to exactly the original. A blend between two clips is a longer join: both
+// play through it, the later one as the segment's `with` (remixModel.blendPieces).
 //
 // A second song plays from its own stems, held beside the first one's under
 // names that start with GUEST ("b:vocals"). A segment's `over` says which of them
@@ -36,6 +37,7 @@ const H = XFADE_SEC / 2;
 const START_FADE = 0.005;
 const STOP_FADE = 0.012;
 const CURVE_N = 64;
+const SHAPE_RATE = 100; // points a second in a blend's curve
 
 const curve = (fn) => Float32Array.from({ length: CURVE_N }, (_, i) => fn(i / (CURVE_N - 1)));
 const CURVES = {
@@ -214,8 +216,9 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
 
   /**
    * Start the stems of one song for [from, to) of a segment. `track` is what that
-   * song plays: { srcStart, gain, plays(name), round? }, `round` for one that goes round
-   * and round; the kinds are how it joins.
+   * song plays: { srcStart, gain, plays(name), levels?, cut?, round? },
+   * `cut` for a jump at the blend it is in, `round` for one that goes round and round; the
+   * kinds are how it joins.
    */
   function scheduleTrack(seg, from, to, track, inKind, outKind) {
     const pre = inKind === "start" ? 0 : H;
@@ -233,12 +236,26 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
     const xfade = Math.min(2 * H, body / 2 + Math.min(pre, post), dur / 2);
 
     // The clip's own level and fades, as a function of time within the segment.
+    const { off, len } = seg.part || { off: 0, len: seg.len };
     const g = (x) => {
+      const y = x + off;
       let v = seg.gain * track.gain;
-      if (seg.fadeIn > 0 && x < seg.fadeIn) v *= Math.max(0, x / seg.fadeIn);
-      if (seg.fadeOut > 0 && x > seg.len - seg.fadeOut) v *= Math.max(0, (seg.len - x) / seg.fadeOut);
+      if (seg.fadeIn > 0 && y < seg.fadeIn) v *= Math.max(0, y / seg.fadeIn);
+      if (seg.fadeOut > 0 && y > len - seg.fadeOut) v *= Math.max(0, (len - y) / seg.fadeOut);
       return v;
     };
+    // In a blend, how far in or out it is as well.
+    const blended = (x) => {
+      const u = Math.max(0, Math.min(1, x / seg.len));
+      const r = seg.ramp === "in" ? u : 1 - u;
+      return g(x) * (track.cut ? Math.sin((r * Math.PI) / 2) : r);
+    };
+    const shaped = seg.ramp || (seg.part && (seg.fadeIn > 0 || seg.fadeOut > 0));
+    const steps = Math.max(1, Math.ceil(dur * SHAPE_RATE));
+    const points = shaped && Array.from({ length: steps + 1 }, (_, i) => {
+      const x = from - seg.at + ctxFrom - run.cursorCtx + (i / steps) * dur;
+      return seg.ramp ? blended(x) : g(x);
+    });
     const x1 = to - seg.at;
     const atX = (x) => run.cursorCtx + (x - (from - seg.at));
     // Where the sound starts within the segment: past `from` when the song itself starts later.
@@ -255,15 +272,20 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
       const xg = ctx.createGain();
       src.connect(cg).connect(xg).connect(out);
 
-      // Clip level and fades.
-      cg.gain.setValueAtTime(g(x0), ctxFrom);
-      if (seg.fadeIn > 0 && x0 < seg.fadeIn) {
-        cg.gain.linearRampToValueAtTime(g(Math.min(seg.fadeIn, x1)), atX(Math.min(seg.fadeIn, x1)));
-      }
-      const foStart = seg.len - seg.fadeOut;
-      if (seg.fadeOut > 0 && x1 > foStart) {
-        if (x0 < foStart) cg.gain.setValueAtTime(g(foStart), atX(foStart));
-        cg.gain.linearRampToValueAtTime(g(x1), atX(x1));
+      // Clip level and fades, with the stem's own level in the clip.
+      const level = dbToGain(track.levels?.[name.slice(deckOf(name).length)] || 0);
+      if (shaped) {
+        cg.gain.setValueCurveAtTime(Float32Array.from(points, (v) => v * level), ctxFrom, dur);
+      } else {
+        cg.gain.setValueAtTime(level * g(x0), ctxFrom);
+        if (seg.fadeIn > 0 && x0 < seg.fadeIn) {
+          cg.gain.linearRampToValueAtTime(level * g(Math.min(seg.fadeIn, x1)), atX(Math.min(seg.fadeIn, x1)));
+        }
+        const foStart = seg.len - seg.fadeOut;
+        if (seg.fadeOut > 0 && x1 > foStart) {
+          if (x0 < foStart) cg.gain.setValueAtTime(level * g(foStart), atX(foStart));
+          cg.gain.linearRampToValueAtTime(level * g(x1), atX(x1));
+        }
       }
 
       // The join halves.
@@ -371,20 +393,24 @@ export function createRemixPlayer({ onTime, onEnded } = {}) {
         return xOut ? "cut" : "cont";
       };
 
-      const own = { srcStart: seg.srcStart, gain: 1, plays: (n) => !deckOf(n) && !seg.mute.includes(n) };
-      scheduleTrack(seg, run.cursorPos, to, own, inKind(seg.xIn), outKind(seg.xOut));
-      if (seg.over) {
-        const { over } = seg;
-        const guest = {
-          srcStart: over.srcStart,
-          gain: over.gain,
-          plays: (n) => deckOf(n) === GUEST && over.stems.includes(n.slice(GUEST.length)),
-        };
-        scheduleTrack(seg, run.cursorPos, to, guest, inKind(over.xIn), outKind(over.xOut));
-      }
-      for (const l of seg.loops || []) {
-        const track = { srcStart: l.srcStart, gain: 1, round: true, plays: (n) => n === LOOP + l.id && loopSeconds.get(n) > 0 };
-        scheduleTrack(seg, run.cursorPos, to, track, inKind(l.xIn), outKind(l.xOut));
+      for (const part of seg.with ? [seg, seg.with] : [seg]) {
+        const own = { srcStart: part.srcStart, gain: 1, levels: part.levels, cut: part.cut, plays: (n) => !deckOf(n) && !part.mute.includes(n) };
+        scheduleTrack(part, run.cursorPos, to, own, inKind(part.xIn), outKind(part.xOut));
+        if (part.over) {
+          const { over } = part;
+          const guest = {
+            srcStart: over.srcStart,
+            gain: over.gain,
+            levels: over.levels,
+            cut: over.cut,
+            plays: (n) => deckOf(n) === GUEST && over.stems.includes(n.slice(GUEST.length)),
+          };
+          scheduleTrack(part, run.cursorPos, to, guest, inKind(over.xIn), outKind(over.xOut));
+        }
+        for (const l of part.loops || []) {
+          const track = { srcStart: l.srcStart, gain: 1, round: true, cut: l.cut, plays: (n) => n === LOOP + l.id && loopSeconds.get(n) > 0 };
+          scheduleTrack(part, run.cursorPos, to, track, inKind(l.xIn), outKind(l.xOut));
+        }
       }
       scheduleShots(run.cursorPos, to);
       scheduleClicks(run.cursorPos, to);

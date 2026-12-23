@@ -55,6 +55,35 @@ test.describe("remix: a second song", () => {
     expect(res.status()).toBe(200);
   });
 
+  test("a clip sets a level for each stem and blends in, and keeps both", async ({ page, request }) => {
+    await openWithSecondSong(page);
+    const pick = () => page.locator(".rx-clip").nth(1).locator(".rx-clip-head").click();
+    await page.locator(".rx-clip .rx-clip-head").first().click();
+    await page.keyboard.press("Shift+S");
+    await pick();
+    await page.locator("#rxGuestVocals").click();
+    const own = page.locator('[data-level="drums"][data-deck=""]');
+    const theirs = page.locator('[data-level="vocals"][data-deck="over"]');
+    await own.fill("-9");
+    await own.dispatchEvent("change");
+    await theirs.fill("-4");
+    await theirs.dispatchEvent("change");
+    await page.locator("#rxBlend").selectOption("0.5");
+    await expect(page.locator(".rx-fade.blend")).toHaveCount(2);
+    await expect(page.locator("#rxSave")).toHaveText("Saved");
+
+    const id = await page.locator("#rxRemixSelect").inputValue();
+    await page.reload();
+    await loaded(page);
+    await pick();
+    await expect(own).toHaveValue("-9");
+    await expect(theirs).toHaveValue("-4");
+    await expect(page.locator("#rxBlend")).toHaveValue("0.5");
+    await own.dblclick();
+    await expect(own).toHaveValue("0");
+    expect((await request.get(`/api/jobs/${JOB_ID}/remixes/${id}/export.wav`)).status()).toBe(200);
+  });
+
   test("a section of it is dragged in as its own clip, and leaves with it", async ({ page }) => {
     await openWithSecondSong(page);
     const clips = page.locator(".rx-clip");

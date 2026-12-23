@@ -58,6 +58,10 @@ nothing goes back to upstream StemDeck.
    same joins: a 12 ms crossfade centred on each join, equal power where the music jumps
    and linear where the next clip carries straight on in the source, so splitting a clip
    and playing it in order is bit-exact. A remix is exactly as long as its clips added up.
+   A clip's `blend` makes the join into it longer by the same rules: each clip plays on past
+   the join, or starts before it, by half the blend. The length does not change. A blend takes
+   at most half of either clip, and a fade at the same join wins over it
+   (`remix_render._join_width`, `remixModel.blendWidth`).
 
 9. **Two songs play at one steady tempo.** A real recording's beats wander, so two of them
    never stay together on their own. A remix with a second song plays both from copies of
@@ -155,6 +159,8 @@ One entry of `jobs/<id>/remixes.json` (`{"remixes": [...]}`), checked by
       "gain_db": 0,
       "fade_in": 0,
       "fade_out": 2,
+      "levels": { "drums": -6 },
+      "blend": 0,
       "over": { "job_id": "b1b2c3d4e5f6", "from_bar": 8, "skip": 0, "stems": ["vocals"], "gain_db": 0 }
     }
   ],
@@ -173,7 +179,8 @@ One entry of `jobs/<id>/remixes.json` (`{"remixes": [...]}`), checked by
 
 - `from_bar` (inclusive) and `to_bar` (exclusive) index the original song's bar grid.
 - `mute` lists the stems silenced in that clip; `gain_db` is the clip's level; `fade_in`
-  and `fade_out` are in bars.
+  and `fade_out` are in bars. `levels` turns single stems up or down in dB, and `blend` is how
+  many bars the clip before takes to become this one.
 - `mix` is the remix's base level and mute for each stem, under every clip.
 - `bpm` is the steady tempo, or null to follow the song. `guest` is the second song, and needs
   a `bpm`. `over` is what a clip plays from it, or null.
@@ -223,11 +230,11 @@ script.
 - Gapless playback: a lookahead scheduler with one `AudioBufferSourceNode` per stem per
   stretch of clips, swapped live when the arrangement changes.
 
-### 4. Per-clip mix: partly done
+### 4. Per-clip mix: done
 
 - Done: per-clip stem mutes, clip level, fades in and out, and a base mix per remix.
-- Not yet: a level per stem per clip (only mutes today), and longer crossfades between
-  clips.
+- Done: a level for each stem in a clip (`clip.levels`, and `over.levels` for the second song),
+  and a blend from one clip into the next, up to 16 bars in the menu (`clip.blend`).
 
 ### 5. A second song: first pass done
 
@@ -279,7 +286,7 @@ script.
 
 - Export a remix as a REAPER project with the clips already cut and placed (StemDeck can
   already export stems as a REAPER project).
-- Transitions such as filter sweeps.
+- Transitions such as filter sweeps, and swapping the bass partway through a blend.
 - Suggested 8- and 16-bar phrases.
 - Key change across a whole remix (a steady tempo is done).
 - Presets such as "DJ extended edit".

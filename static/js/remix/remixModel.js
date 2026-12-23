@@ -188,6 +188,8 @@ export function clampBars(clip, starts) {
  * `over`: { srcStart, gridStart, stems, gain, xIn, xOut }, what it plays from that song, or
  * null. Its joins are judged on its own, as remix_render.render does.
  * `loops` is the same for the sound loops under it: { id, srcStart, xIn, xOut }.
+ * `blendIn` is how far the join before the clip reaches either side of it, in seconds, or 0
+ * for the usual short crossfade.
  */
 export function layout(clips, starts, guest = null) {
   const items = [];
@@ -196,7 +198,7 @@ export function layout(clips, starts, guest = null) {
     const [a, b] = clampBars(clip, starts);
     const srcStart = starts[a];
     const srcEnd = starts[b];
-    items.push({ clip, index, at, len: srcEnd - srcStart, srcStart, srcEnd, fromBar: a, toBar: b, xIn: false, xOut: false, over: overAt(clip, guest) });
+    items.push({ clip, index, at, len: srcEnd - srcStart, srcStart, srcEnd, fromBar: a, toBar: b, xIn: false, xOut: false, over: overAt(clip, guest), blendIn: 0 });
     at += srcEnd - srcStart;
   });
   for (let i = 0; i + 1 < items.length; i++) {
@@ -208,6 +210,7 @@ export function layout(clips, starts, guest = null) {
     const overCut = !a || !b || Math.abs(a.srcStart + items[i].len - b.srcStart) > 1e-6;
     if (a) a.xOut = overCut;
     if (b) b.xIn = overCut;
+    items[i + 1].blendIn = blendWidth(items[i], items[i + 1]);
   }
   // A loop starts at the first of a run of neighbours that have it, and goes round until the last.
   items.forEach((it, i) => {
@@ -224,6 +227,13 @@ export function layout(clips, starts, guest = null) {
   return { items, total: at };
 }
 
+/** Half the length of the blend from one layout item into the next (remix_render._join_width). */
+function blendWidth(a, b) {
+  if (!b.clip.blend || a.clip.fade_out || b.clip.fade_in) return 0;
+  const bar = b.len / Math.max(1, b.toBar - b.fromBar);
+  return Math.min((b.clip.blend * bar) / 2, a.len / 2, b.len / 2);
+}
+
 function overAt(clip, guest) {
   const { over } = clip;
   if (!over || !guest || over.job_id !== guest.jobId) return null;
@@ -234,6 +244,7 @@ function overAt(clip, guest) {
     srcStart: gridStart - (guest.nudge || 0), // what is heard there
     stems: over.stems,
     gain: dbToGain(over.gain_db || 0),
+    levels: over.levels || {},
     xIn: false,
     xOut: false,
   };
@@ -263,17 +274,20 @@ function sameMutes(a, b) {
   return a.every((x) => b.includes(x));
 }
 
+const sameLevels = (a, b) => STEM_ORDER.every((s) => (a[s] || 0) === (b[s] || 0));
+
 /** Whether the second song plays on unchanged from segment `a` into item `b`. */
 function sameOver(a, b) {
   if (!a || !b) return !a && !b;
-  return !b.xIn && a.gain === b.gain && sameMutes(a.stems, b.stems);
+  return !b.xIn && a.gain === b.gain && sameMutes(a.stems, b.stems) && sameLevels(a.levels, b.levels);
 }
 
 /**
  * What the player schedules: the layout with neighbours that join seamlessly
  * (same place in the song, same mutes and level, no fade across the join)
  * merged, so they play from one source with nothing at the join at all.
- * Each segment: { at, len, srcStart, mute: string[], gain, fadeIn, fadeOut, xIn, xOut, over, loops }.
+ * Each segment: { at, len, srcStart, mute: string[], gain, levels, fadeIn, fadeOut, xIn, xOut, over, loops }.
+ * Where one blends into the next, that stretch is a segment of its own (blendPieces).
  */
 export function segments(lay) {
   const out = [];
@@ -285,6 +299,8 @@ export function segments(lay) {
       srcStart: it.srcStart,
       mute: [...(it.clip.mute || [])],
       gain: dbToGain(it.clip.gain_db || 0),
+      levels: it.clip.levels || {},
+      blendIn: it.blendIn,
       fadeIn: Math.min(it.len, (it.clip.fade_in || 0) * barSec),
       fadeOut: Math.min(it.len, (it.clip.fade_out || 0) * barSec),
       xIn: it.xIn,
@@ -294,7 +310,7 @@ export function segments(lay) {
     };
     const prev = out[out.length - 1];
     if (prev && !it.xIn && prev.fadeOut === 0 && seg.fadeIn === 0
-        && prev.gain === seg.gain && sameMutes(prev.mute, seg.mute)
+        && prev.gain === seg.gain && sameMutes(prev.mute, seg.mute) && sameLevels(prev.levels, seg.levels)
         && sameOver(prev.over, seg.over)
         && prev.loops.length === seg.loops.length && seg.loops.every((l) => !l.xIn)) {
       prev.len += seg.len;
@@ -306,6 +322,38 @@ export function segments(lay) {
     }
     out.push(seg);
   }
+  return blendPieces(out);
+}
+
+/**
+ * Cut segments up around their blends: each on its own, then the two together
+ * from half the blend before the join to half after, the later one as `with`.
+ * A piece knows which part of its clip it is (`part`: { off, len }), for the
+ * clip's own fades, and in a blend whether it comes or goes (`ramp`).
+ */
+function blendPieces(segs) {
+  if (!segs.some((s) => s.blendIn)) return segs;
+  const cut = (s, from, to, ramp = null) => ({
+    ...s,
+    at: s.at + from,
+    len: to - from,
+    srcStart: s.srcStart + from,
+    part: { off: from, len: s.len },
+    ramp,
+    // Inside the clip the music carries straight on; the clip's own joins are the ramp's to shape.
+    xIn: from === 0 && s.xIn,
+    xOut: to === s.len && s.xOut,
+    over: s.over && { ...s.over, srcStart: s.over.srcStart + from, xIn: from === 0 && s.over.xIn, xOut: to === s.len && s.over.xOut, cut: ramp && s.over[ramp === "in" ? "xIn" : "xOut"] },
+    loops: s.loops.map((l) => ({ ...l, srcStart: l.srcStart + from, xIn: from === 0 && l.xIn, xOut: to === s.len && l.xOut, cut: ramp && l[ramp === "in" ? "xIn" : "xOut"] })),
+    cut: ramp && s[ramp === "in" ? "xIn" : "xOut"],
+  });
+  const out = [];
+  segs.forEach((s, i) => {
+    const next = segs[i + 1];
+    const b = next?.blendIn || 0;
+    if (s.len - b - s.blendIn > 1e-6) out.push(cut(s, s.blendIn, s.len - b));
+    if (b) out.push({ ...cut(s, s.len - b, s.len + b, "out"), with: cut(next, -b, b, "in") });
+  });
   return out;
 }
 
@@ -331,6 +379,8 @@ export function makeClip(fields) {
     gain_db: 0,
     fade_in: 0,
     fade_out: 0,
+    levels: {},
+    blend: 0,
     over: null,
     loops: [],
     shots: [],
@@ -466,7 +516,7 @@ export function splitClip(clips, id, bar, beatsBetween = FOUR_BEAT_BARS) {
   const c = clips[i];
   if (!(bar > c.from_bar && bar < c.to_bar)) return null;
   const left = { ...c, mute: [...c.mute], to_bar: bar, fade_out: 0 };
-  const right = { ...c, mute: [...c.mute], id: newClipId(), from_bar: bar, fade_in: 0, over: shiftOver(c.over, c.from_bar, bar, beatsBetween) };
+  const right = { ...c, mute: [...c.mute], id: newClipId(), from_bar: bar, fade_in: 0, blend: 0, over: shiftOver(c.over, c.from_bar, bar, beatsBetween) };
   // Each one-shot goes with the half it sounds in.
   const cut = beatsBetween(c.from_bar, bar);
   left.shots = (c.shots || []).filter((s) => s.at < cut);
@@ -643,7 +693,7 @@ export function layOver(clips, ids, { jobId, part, stems, fromBar }, beatsBetwee
     }
     // Mutes left by an earlier swap go with it; ones made by hand stay.
     const kept = c.over ? [] : c.mute;
-    const over = { job_id: jobId, from_bar: fromBar, skip, stems: partStems(part, stems), gain_db: 0 };
+    const over = { job_id: jobId, from_bar: fromBar, skip, stems: partStems(part, stems), gain_db: 0, levels: {} };
     skip = Math.round((skip + beatsBetween(c.from_bar, c.to_bar)) * 1000) / 1000;
     return { ...c, mute: STEM_ORDER.filter((s) => mute.includes(s) || kept.includes(s)), over };
   });
@@ -717,7 +767,7 @@ export function guestClips({ jobId, stems, from, to, label, color }, { starts, g
     const len = Math.min(left, hi - at);
     out.push(makeClip({
       label, color, from_bar: at, to_bar: at + len, mute: [...STEM_ORDER],
-      over: { job_id: jobId, from_bar: from, skip, stems: [...stems], gain_db: 0 },
+      over: { job_id: jobId, from_bar: from, skip, stems: [...stems], gain_db: 0, levels: {} },
     }));
     skip = Math.round((skip + beatsBetween(at, at + len)) * 1000) / 1000;
     left -= len;
@@ -843,7 +893,7 @@ export function recount(clips, from, to) {
     const scale = (b - a) / Math.max(1, c.to_bar - c.from_bar);
     // Twice the bars is twice the beats, with as many in each bar as before.
     const shots = (c.shots || []).map((s) => ({ ...s, at: Math.round(s.at * scale * 1000) / 1000 }));
-    return { ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * scale, fade_out: c.fade_out * scale, shots };
+    return { ...c, from_bar: a, to_bar: b, fade_in: c.fade_in * scale, fade_out: c.fade_out * scale, blend: (c.blend || 0) * scale, shots };
   });
 }
 

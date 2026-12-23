@@ -36,8 +36,10 @@ def test_a_clip_is_cleaned_to_its_known_fields():
         "to_bar": 4,
         "mute": ["vocals", "drums"],
         "gain_db": arrangement.MAX_GAIN_DB,
+        "levels": {},
         "fade_in": 0.0,
         "fade_out": 0.0,
+        "blend": 0.0,
         "over": None,
         "loops": [],
         "shots": [],
@@ -59,6 +61,15 @@ def test_a_clip_is_cleaned_to_its_known_fields():
 )
 def test_a_clip_that_is_not_one_is_dropped(bad):
     assert arrangement.clean_clip(bad) is None
+
+
+def test_stem_levels_and_blends_are_kept_in_range():
+    clip = arrangement.clean_clip(
+        _clip(levels={"drums": -6, "bass": 0, "kazoo": 3, "vocals": "loud"}, blend=999)
+    )
+    assert clip["levels"] == {"drums": -6.0}
+    assert clip["blend"] == arrangement.MAX_BLEND_BARS
+    assert arrangement.clean_clip(_clip(levels=[1], blend=-2))["levels"] == {}
 
 
 def test_fades_never_overlap_or_outrun_the_clip():
@@ -186,6 +197,7 @@ def test_a_tempo_that_makes_no_sense_is_dropped(bpm):
 
 def test_over_keeps_only_what_plays():
     over = {"job_id": GUEST["job_id"], "from_bar": 4, "stems": ["vocals", "kazoo"]}
-    assert arrangement.clean_over(over) == {**over, "stems": ["vocals"], "skip": 0, "gain_db": 0}
+    kept = {**over, "stems": ["vocals"], "skip": 0, "gain_db": 0, "levels": {}}
+    assert arrangement.clean_over(over) == kept
     assert arrangement.clean_over({**over, "stems": []}) is None
     assert arrangement.clean_over({**over, "job_id": "../../etc"}) is None

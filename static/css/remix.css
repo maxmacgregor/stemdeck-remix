@@ -264,6 +264,11 @@ button { font: inherit; color: inherit; }
 .rx-gain-badge { font-size: 9px; font-family: var(--font-mono); padding: 1px 4px; border-radius: 3px; background: rgba(0,0,0,.55); color: var(--fg-2); }
 .rx-fade { position: absolute; top: 22px; bottom: 0; pointer-events: none; }
 .rx-fade.in { left: 0; background: linear-gradient(to bottom right, rgba(0,0,0,.55) 50%, transparent 50%); }
+.rx-fade.blend { opacity: .8; }
+.rx-stem-level { display: inline-flex; align-items: center; gap: 5px; }
+.rx-stem-level .rx-range { width: 64px; }
+.rx-stem-level label { color: var(--muted); font-size: 12px; }
+.rx-stem-level .rx-db { min-width: 26px; font-size: 11px; }
 .rx-fade.out { right: 0; background: linear-gradient(to bottom left, rgba(0,0,0,.55) 50%, transparent 50%); }
 .rx-handle { position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; z-index: 2; }
 .rx-handle.l { left: 0; }

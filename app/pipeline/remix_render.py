@@ -11,6 +11,9 @@ remix is exactly as long as its clips added up, and the page's player
 (static/js/remix/remixPlayer.js), which joins clips the same way, shows the same
 length and the same times.
 
+A clip's `blend` makes the join into it that many bars long instead. Each clip
+then plays on past its own end, or starts before its own start, by half of it.
+
 Stems are decoded and mixed one at a time, so memory holds one stem and the
 result, not every stem at once.
 
@@ -102,6 +105,7 @@ class _Piece:
     src: int
     at: int
     env: np.ndarray
+    levels: dict[str, float]  # dB, for the stems that have one
 
 
 def _add_stems(
@@ -127,7 +131,9 @@ def _add_stems(
             lo, hi = max(0, p.src), min(n, p.src + len(p.env))
             if hi > lo:
                 piece[lo - p.src : hi - p.src] = audio[lo:hi]
-            out[p.at : p.at + len(piece)] += piece * (p.env * level)[:, None]
+            out[p.at : p.at + len(piece)] += (
+                piece * (p.env * level * _db_to_gain(p.levels.get(name, 0.0)))[:, None]
+            )
         del audio
 
 
@@ -144,6 +150,18 @@ def repeat(audio: np.ndarray, period: float, start: int, count: int) -> np.ndarr
     at = np.arange(start, start + count)
     turn = np.floor(at / period)
     return audio[np.clip(np.round(at - turn * period).astype(int), 0, len(audio) - 1)]
+
+
+def _join_width(clips: list[dict[str, Any]], lengths: list[int], half: int) -> int:
+    """Samples that the join between two clips reaches either side of it. A
+    blend takes at most half of each clip, so a clip's two joins never meet,
+    and gives way to a fade there. remixModel.blendWidth is the same."""
+    before, after = clips
+    if after.get("blend") and not before.get("fade_out") and not after.get("fade_in"):
+        bar = lengths[1] / max(1, after["to_bar"] - after["from_bar"])
+        wide = min(int(round(after["blend"] * bar / 2)), lengths[0] // 2, lengths[1] // 2)
+        return max(1, wide)
+    return min(half, lengths[0] // 4, lengths[1] // 4)
 
 
 def _add_shot(out: np.ndarray, audio: np.ndarray, at: int, level: float, fade: int) -> None:
@@ -187,7 +205,7 @@ def render(
     # Each join: how far either side it reaches, and whether the music jumps
     # there (a cut) or carries straight on in the original (a split clip played
     # back in order, perhaps with a stem muted from the split on).
-    widths = [min(half, lengths[i] // 4, lengths[i + 1] // 4) for i in range(last)]
+    widths = [_join_width(clips[i : i + 2], lengths[i : i + 2], half) for i in range(last)]
     cuts = [abs(spans[i][1] - spans[i + 1][0]) > 1e-9 for i in range(last)]
 
     # The same for the second song: where each clip starts in it, or None.
@@ -225,7 +243,7 @@ def render(
             cut_out=i < last and cuts[i],
         )
         kept = frozenset(stems) - frozenset(clip["mute"])
-        pieces.append(_Piece(kept, bounds[i][0] - pre, cursor - pre, env))
+        pieces.append(_Piece(kept, bounds[i][0] - pre, cursor - pre, env, clip.get("levels", {})))
         start = overs[i]
         if start is not None:
             env = _clip_envelope(
@@ -244,7 +262,9 @@ def render(
             if i == 0 or over_cut(i - 1):
                 over_src = int(round(start * sr))
             names = frozenset(clip["over"]["stems"])
-            over_pieces.append(_Piece(names, over_src - pre, cursor - pre, env))
+            over_pieces.append(
+                _Piece(names, over_src - pre, cursor - pre, env, clip["over"].get("levels", {}))
+            )
         over_src += length
         cursor += length
     out = np.zeros((cursor, 2), dtype=np.float32)

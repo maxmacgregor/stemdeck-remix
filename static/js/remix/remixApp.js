@@ -914,15 +914,19 @@ function clipEl(it) {
     .join("");
   const over = it.over
     ? `<span class="rx-over-badge" title="From ${esc(S.guest.song.title || "the second song")}">${esc(overText(it.over.stems))}</span>` : "";
+  const tweaked = STEM_ORDER.filter((s) => clip.levels?.[s] && !clip.mute.includes(s) && songStems().includes(s))
+    .map((s) => `<span class="rx-gain-badge">${STEM_LABELS[s].slice(0, 3)} ${clip.levels[s] > 0 ? "+" : ""}${clip.levels[s]}</span>`).join("");
   const gain = clip.gain_db ? `<span class="rx-gain-badge">${clip.gain_db > 0 ? "+" : ""}${clip.gain_db} dB</span>` : "";
   const barPx = (it.len / Math.max(1, bars)) * S.pps;
   const fades = (clip.fade_in ? `<div class="rx-fade in" style="width:${(clip.fade_in * barPx).toFixed(1)}px"></div>` : "")
-    + (clip.fade_out ? `<div class="rx-fade out" style="width:${(clip.fade_out * barPx).toFixed(1)}px"></div>` : "");
+    + (clip.fade_out ? `<div class="rx-fade out" style="width:${(clip.fade_out * barPx).toFixed(1)}px"></div>` : "")
+    + (it.blendIn ? `<div class="rx-fade in blend" style="width:${(it.blendIn * S.pps).toFixed(1)}px"></div>` : "")
+    + (S.lay.items[it.index + 1]?.blendIn ? `<div class="rx-fade out blend" style="width:${(S.lay.items[it.index + 1].blendIn * S.pps).toFixed(1)}px"></div>` : "");
   d.innerHTML = `
     <div class="rx-clip-head"><span class="rx-clip-label">${esc(clip.label)}</span>${w > 90 && (fromGuest || !silenced) ? `<span class="rx-clip-bars">${barA + 1}–${barB}</span>` : ""}</div>
     <canvas class="rx-clip-wave"></canvas>
     ${fades}
-    <div class="rx-clip-foot">${over}${loops}${badges}${gain}</div>
+    <div class="rx-clip-foot">${over}${loops}${badges}${tweaked}${gain}</div>
     ${S.shots.filter((s) => s.clipId === clip.id).map((s) => {
     const name = esc(loopById(s.id)?.name || "Deleted sound");
     return `<div class="rx-shot" data-shot="${s.index}" style="left:${((s.t - it.at) * S.pps).toFixed(1)}px" title="${name}. Drag to move it.">${name}</div>`;
@@ -956,7 +960,8 @@ function drawClipWave(canvas) {
   if (!S.envs) return;
   const muted = new Set(it.clip.mute || []);
   for (const [name, m] of Object.entries(S.current.mix || {})) if (m.mute) muted.add(name);
-  const envs = [...S.envs].filter(([name]) => !muted.has(name)).map(([, e]) => e);
+  const stemGain = (levels, name) => 10 ** ((levels?.[name] || 0) / 20);
+  const envs = [...S.envs].filter(([name]) => !muted.has(name)).map(([name, e]) => [e, stemGain(it.clip.levels, name)]);
   const mid = cssH / 2;
   const scale = (cssH / 2 - 3) / S.envMax;
   g.fillStyle = lighten(it.clip.color, 0.35);
@@ -970,23 +975,23 @@ function drawClipWave(canvas) {
     let peak = 0;
     for (let i = i0; i < i1; i++) {
       let sum = 0;
-      for (const e of envs) sum += e[i] || 0;
+      for (const [e, gain] of envs) sum += (e[i] || 0) * gain;
       if (sum > peak) peak = sum;
     }
-    const h = Math.max(1, peak * scale);
+    const h = Math.min(mid - 1, Math.max(1, peak * scale));
     g.fillRect(x, mid - h, bar, h * 2);
   }
   if (!it.over || !S.guest?.envs) return;
   // What the second song adds, over the top.
   const level = 10 ** ((S.current.guest.gain_db || 0) / 20);
   const added = it.over.stems.filter((name) => !S.current.guestMix[name]?.mute)
-    .map((name) => S.guest.envs.get(name)).filter(Boolean);
+    .map((name) => [S.guest.envs.get(name), stemGain(it.over.levels, name)]).filter(([e]) => e);
   g.fillStyle = "rgba(244,183,64,.8)";
   for (let x = 0; x < cssW; x += bar + 1) {
     const i0 = Math.floor((it.over.srcStart + x * secPerPx) * ENV_RATE);
     const i1 = Math.max(i0 + 1, i0 + Math.ceil((bar + 1) * secPerPx * ENV_RATE));
     let peak = 0;
-    for (let i = i0; i < i1; i++) peak = Math.max(peak, added.reduce((sum, e) => sum + (e[i] || 0), 0));
+    for (let i = i0; i < i1; i++) peak = Math.max(peak, added.reduce((sum, [e, gain]) => sum + (e[i] || 0) * gain, 0));
     const h = Math.min(mid - 1, (peak * level * (cssH / 2 - 3)) / S.envMax);
     if (h > 0.5) g.fillRect(x, mid - h, bar, h * 2);
   }
@@ -1123,18 +1128,43 @@ function stemToggles(clips) {
   }).join("");
 }
 
+/** One clip's stems: each a mute button and its level in the clip. `deck` is "" or "over", the second song. */
+function stemLevels(names, isOn, levels, deck = "") {
+  return names.map((s) => {
+    const on = isOn(s);
+    const db = levels?.[s] || 0;
+    const song = deck ? "the second song's " : "";
+    // A muted stem has no level to set, which leaves the row room for the rest.
+    return `<span class="rx-stem-level">
+      <button type="button" class="rx-stem-toggle" data-${deck ? "over-" : ""}stem="${s}" aria-pressed="${on}" style="--sc:${STEM_COLORS[s]}" title="${on ? "Mute" : "Play"} ${song}${STEM_LABELS[s]} in this clip">${STEM_LABELS[s]}</button>
+      ${on ? `<input type="range" class="rx-range" data-level="${s}" data-deck="${deck}" min="-24" max="6" step="0.5" value="${db}" aria-label="${song}${STEM_LABELS[s]} level in this clip" title="${dbText(db)}. Double-click for 0 dB" />
+      <span class="rx-db">${db ? `${db > 0 ? "+" : ""}${db}` : ""}</span>` : ""}</span>`;
+  }).join("");
+}
+
+const BLENDS = [0, 0.25, 0.5, 1, 2, 4, 8, 16];
+
+/** How long the clip before takes to become this one. */
+function blendField(c, it) {
+  const before = S.lay.items[it.index - 1];
+  const why = !before ? "The first clip has nothing before it to blend with"
+    : before.clip.fade_out || c.fade_in ? "Take off the fade at this join to blend here"
+      : "How long the clip before takes to become this one, centred on the join";
+  const sizes = [...new Set([...BLENDS, c.blend || 0])].sort((a, b) => a - b);
+  const text = (n) => (n === 0 ? "None" : n === 0.25 ? "¼ bar" : n === 0.5 ? "½ bar" : barsLabel(n));
+  return `<label for="rxBlend" style="min-width:auto" title="${why}">Blend in</label>
+    <select id="rxBlend" class="rx-select rx-select-sm" title="${why}"${before && !before.clip.fade_out && !c.fade_in ? "" : " disabled"}>${sizes.map((n) => `<option value="${n}"${n === (c.blend || 0) ? " selected" : ""}>${text(n)}</option>`).join("")}</select>`;
+}
+
 /** The second song's part in one clip. */
 function overRow(c, it) {
   const bar = barAt(S.guest.starts, it.over.gridStart + 1e-6) + 1;
-  const toggles = guestStems().map((s) => {
-    const on = c.over.stems.includes(s);
-    return `<button type="button" class="rx-stem-toggle" data-over-stem="${s}" aria-pressed="${on}" style="--sc:${STEM_COLORS[s]}" title="${on ? "Mute" : "Play"} the second song's ${STEM_LABELS[s]} in this clip">${STEM_LABELS[s]}</button>`;
-  }).join("");
+  const toggles = stemLevels(guestStems(), (s) => c.over.stems.includes(s), c.over.levels, "over");
   return `<div class="rx-row"><span class="rx-field-label">2nd song</span>${toggles}
     <label for="rxOverBar" style="min-width:auto">from bar</label>
     <input id="rxOverBar" class="rx-input rx-num" type="number" min="1" max="${barCount(S.guest.starts)}" value="${bar}" />
-    <label for="rxOverGain" style="min-width:auto">Level</label>
-    <input id="rxOverGain" class="rx-range" type="range" min="-24" max="6" step="0.5" value="${c.over.gain_db}" />
+    <span class="rx-stem-level"><label for="rxOverGain">Level</label>
+    <input id="rxOverGain" class="rx-range" type="range" min="-24" max="6" step="0.5" value="${c.over.gain_db}" /></span>
     ${isGuestClip(c) ? "" : '<button class="rx-btn rx-sm-text" data-act="unover" type="button">Take out</button>'}</div>`;
 }
 
@@ -1228,7 +1258,7 @@ function renderInspector() {
         <input id="rxTo" class="rx-input rx-num" type="number" min="1" max="${n}" value="${it.toBar}" />
         <span class="rx-muted-text">of ${n} in the original</span>
       </div>`}
-      <div class="rx-row"><span class="rx-field-label">Stems</span>${stemToggles([c])}</div>
+      <div class="rx-row"><span class="rx-field-label">Stems</span>${stemLevels(songStems(), (s) => !c.mute.includes(s), c.levels)}</div>
       ${it.over ? overRow(c, it) : ""}
       ${c.loops?.length ? `<div class="rx-row"><span class="rx-field-label">Loops</span>${c.loops.map((id) => `<button type="button" class="rx-btn rx-sm-text" data-unloop="${id}" title="Take this loop out of the clip">${esc(loopById(id)?.name || "Deleted loop")} ✕</button>`).join("")}</div>` : ""}
       ${shotRow(c)}
@@ -1241,12 +1271,22 @@ function renderInspector() {
         <label for="rxFadeOut" style="min-width:auto">Fade out</label>
         <input id="rxFadeOut" class="rx-input rx-num" type="number" min="0" max="${len}" step="0.5" value="${c.fade_out}" />
         <span class="rx-muted-text">bars</span>
+        ${blendField(c, it)}
       </div>
     </div>`;
 }
 
+/** Set one stem's level within a clip. */
+function setLevel(c, { level: stem, deck }, db) {
+  const levels = { ...(deck ? c.over : c).levels, [stem]: db };
+  commit({ clips: updateClip(S.current.clips, c.id, deck ? { over: { ...c.over, levels } } : { levels }) });
+}
+
 function wireInspector() {
   const box = el.inspector;
+  box.addEventListener("dblclick", (e) => {
+    if (e.target.dataset.level) setLevel(clipById(selectedIds()[0]), e.target.dataset, 0);
+  });
   box.addEventListener("click", (e) => {
     const overStem = e.target.closest("[data-over-stem]")?.dataset.overStem;
     if (overStem) {
@@ -1299,7 +1339,11 @@ function wireInspector() {
     if (!c) return;
     const t = e.target;
     const n = barCount(S.starts);
-    if (t.dataset.shotAt) {
+    if (t.dataset.level) setLevel(c, t.dataset, Number(t.value));
+    else if (t.id === "rxBlend") {
+      t.blur();
+      commit({ clips: updateClip(S.current.clips, id, { blend: Number(t.value) }) });
+    } else if (t.dataset.shotAt) {
       const at = Math.max(0, (Number(t.value) || 1) - 1);
       const shots = c.shots.map((s, i) => (i === Number(t.dataset.shotAt) ? { ...s, at } : s));
       commit({ clips: updateClip(S.current.clips, id, { shots }) });
@@ -1330,6 +1374,10 @@ function wireInspector() {
     }
   });
   box.addEventListener("input", (e) => {
+    if (e.target.dataset.level) {
+      const v = Number(e.target.value);
+      e.target.nextElementSibling.textContent = `${v > 0 ? "+" : ""}${v}`;
+    }
     if (e.target.id === "rxGain") {
       const v = Number(e.target.value);
       $("rxGainVal").textContent = `${v > 0 ? "+" : ""}${v} dB`;

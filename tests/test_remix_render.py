@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from app.core import arrangement
 from app.pipeline import remix_render
@@ -91,3 +92,36 @@ def test_a_loud_sum_is_brought_under_full_scale():
 
 def test_no_clips_is_no_audio():
     assert len(_render([])) == 0
+
+
+def test_a_stem_has_its_own_level_in_a_clip():
+    ones = np.ones((4 * SR, 2), dtype=np.float32) * 0.25
+    clips = [_clip("a", 0, 1), _clip("b", 1, 2, levels={"drums": -20}), _clip("c", 2, 3)]
+    remix = arrangement.clean_remix({"id": "r1", "clips": clips})
+    out = remix_render.render(lambda _: ones, ["vocals", "drums"], [0, 1, 2, 3], remix, sr=SR)
+    assert out[SR // 2, 0] == pytest.approx(0.5)
+    assert out[SR + SR // 2, 0] == pytest.approx(0.275, abs=1e-3)
+
+
+def _blended(b: dict, a: dict | None = None) -> np.ndarray:
+    """The level over two 4 s clips from different places, the second with `b`."""
+    ones = np.ones((40 * SR, 2), dtype=np.float32) * 0.25
+    clips = [_clip("a", 0, 4, **(a or {})), _clip("b", 10, 14, **b)]
+    remix = arrangement.clean_remix({"id": "r1", "clips": clips})
+    return remix_render.render(lambda _: ones, ["drums"], list(range(31)), remix, sr=SR)[:, 0]
+
+
+def test_a_blend_is_centred_on_the_join_and_keeps_the_length():
+    out = _blended({"blend": 2})
+    assert len(out) == 8 * SR
+    # Equal power: both at 0.707 on the join, one alone a bar either side of it.
+    assert out[4 * SR] == pytest.approx(0.25 * 2**0.5, abs=1e-3)
+    assert out[int(2.9 * SR)] == pytest.approx(0.25) == out[int(5.1 * SR)]
+    assert out[int(3.5 * SR)] > 0.3
+
+
+def test_a_blend_takes_half_a_clip_at_most_and_gives_way_to_a_fade():
+    assert _blended({"blend": 32})[int(0.5 * SR)] == pytest.approx(0.25, abs=1e-3)
+    faded = _blended({"blend": 2}, {"fade_out": 1})
+    assert faded[int(2.9 * SR)] == pytest.approx(0.25)
+    assert faded[4 * SR - SR // 10] < 0.05

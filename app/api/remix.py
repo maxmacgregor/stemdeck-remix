@@ -25,7 +25,7 @@ import zipfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
@@ -57,12 +57,17 @@ class GridBody(BaseModel):
     downbeat: int = Field(default=0, ge=0, le=11)
 
 
+# A level for each stem, by name.
+Levels = dict[str, Annotated[float, Field(ge=-120, le=24)]]
+
+
 class OverBody(BaseModel):
     job_id: str = Field(pattern=r"^[a-f0-9]{12}$")
     from_bar: int = Field(default=0, ge=0, le=arrangement.MAX_BAR)
     skip: float = Field(default=0.0, ge=-arrangement.MAX_SKIP_BEATS, le=arrangement.MAX_SKIP_BEATS)
     stems: list[str] = Field(default_factory=list, max_length=16)
     gain_db: float = Field(default=0.0, ge=-120, le=24)
+    levels: Levels = Field(default_factory=dict, max_length=16)
 
 
 class ShotBody(BaseModel):
@@ -80,6 +85,8 @@ class ClipBody(BaseModel):
     gain_db: float = Field(default=0.0, ge=-120, le=24)
     fade_in: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
     fade_out: float = Field(default=0.0, ge=0, le=arrangement.MAX_BAR)
+    levels: Levels = Field(default_factory=dict, max_length=16)
+    blend: float = Field(default=0.0, ge=0, le=arrangement.MAX_BLEND_BARS)
     over: OverBody | None = None
     loops: list[str] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_LOOPS)
     shots: list[ShotBody] = Field(default_factory=list, max_length=arrangement.MAX_CLIP_SHOTS)

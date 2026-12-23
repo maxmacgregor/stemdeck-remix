@@ -75,6 +75,8 @@ MAX_STEADY_BPM = 300.0
 MAX_SEMITONES = 6
 # How far the second song can be slid against the first, either way.
 MAX_NUDGE_MS = 500
+# The longest blend from one clip into the next, in bars.
+MAX_BLEND_BARS = 32.0
 MAX_CLIP_LOOPS = 8
 MAX_CLIP_SHOTS = 64
 MAX_REMIX_LOOPS = 64
@@ -273,6 +275,13 @@ def steady_starts(steady: dict[str, Any], grid: Any = None) -> list[float]:
 # ─── Clips and remixes ────────────────────────────────────────
 
 
+def clean_levels(raw: Any) -> dict[str, float]:
+    """How far each stem is turned up or down within a clip, in dB. Only those that are."""
+    raw = raw if isinstance(raw, dict) else {}
+    levels = {name: clean_gain_db(raw.get(name)) for name in STEM_NAMES}
+    return {name: db for name, db in levels.items() if db}
+
+
 def clean_over(raw: Any) -> dict[str, Any] | None:
     """What a clip plays from the second song: `stems`, from `skip` beats past
     the start of its bar `from_bar`. Splitting or trimming a clip moves `skip`,
@@ -290,6 +299,7 @@ def clean_over(raw: Any) -> dict[str, Any] | None:
         "skip": round(skip, 3),
         "stems": stems,
         "gain_db": clean_gain_db(raw.get("gain_db")),
+        "levels": clean_levels(raw.get("levels")),
     }
 
 
@@ -350,8 +360,10 @@ def clean_clip(raw: Any) -> dict[str, Any] | None:
         "to_bar": to_bar,
         "mute": clean_stem_list(raw.get("mute")),
         "gain_db": clean_gain_db(raw.get("gain_db")),
+        "levels": clean_levels(raw.get("levels")),
         "fade_in": round(fade_in, 3),
         "fade_out": round(fade_out, 3),
+        "blend": round(max(0.0, min(MAX_BLEND_BARS, _finite(raw.get("blend"), 0.0))), 3),
         "over": clean_over(raw.get("over")),
         "loops": clean_loops(raw.get("loops")),
         "shots": clean_shots(raw.get("shots")),

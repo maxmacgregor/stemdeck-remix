@@ -85,6 +85,32 @@ const STARTS = [0, 2, 4, 6, 8, 10, 12, 14, 16]; // 8 two-second bars
 const clip = (id, a, b, extra = {}) => ({ ...makeClip({ from_bar: a, to_bar: b, ...extra }), id });
 const ids = (clips) => clips.map((c) => c.id).join(",");
 
+test("a blend is a segment of its own, half either side of the join", () => {
+  const lay = layout([clip("a", 0, 4), clip("b", 4, 8, { blend: 1, mute: ["drums"] }), clip("c", 0, 4, { blend: 2, levels: { bass: -6 } })], STARTS);
+  assert.deepEqual(lay.items.map((it) => it.blendIn), [0, 1, 2]);
+  const segs = segments(lay);
+  assert.deepEqual(segs.map((s) => [s.at, s.len, s.srcStart, s.with?.srcStart]), [
+    [0, 7, 0, undefined], [7, 2, 7, 7], [9, 5, 9, undefined], [14, 4, 14, -2], [18, 6, 2, undefined],
+  ]);
+  // The music carries straight on at the first join, and jumps at the second.
+  assert.deepEqual([segs[1].cut, segs[1].with.cut, segs[3].cut, segs[3].with.cut], [false, false, true, true]);
+  assert.equal(segs.at(-1).levels.bass, -6);
+  assert.equal(segs.reduce((n, s) => n + s.len, 0), lay.total);
+});
+
+test("a blend takes half of each clip at most, and gives way to a fade", () => {
+  const width = (a, b) => layout([clip("a", 0, 1, a), clip("b", 4, 8, { blend: 16, ...b })], STARTS).items[1].blendIn;
+  assert.equal(width({}, {}), 1);
+  assert.equal(width({ fade_out: 0.5 }, {}), 0);
+  assert.equal(width({}, { fade_in: 0.5 }), 0);
+  assert.equal(layout([clip("a", 0, 1, { blend: 4 })], STARTS).items[0].blendIn, 0);
+});
+
+test("only the first half of a split clip keeps its blend", () => {
+  const { clips } = splitClip([clip("a", 0, 4, { blend: 2 })], "a", 2);
+  assert.deepEqual(clips.map((c) => c.blend), [2, 0]);
+});
+
 test("nearestBar snaps to the closer line", () => {
   assert.equal(nearestBar(STARTS, 2.9), 1);
   assert.equal(nearestBar(STARTS, 3.1), 2);
